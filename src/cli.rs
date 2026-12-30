@@ -301,6 +301,44 @@ fn collect_flags(matches: &clap::ArgMatches, log_sensitive: bool) -> Vec<crate::
     flags
 }
 
+#[derive(Debug, PartialEq)]
+enum RemoteSend {
+    Sent,
+    /// Accepted, but the server did not say it was sent. Holds its message.
+    Unconfirmed(String),
+}
+
+/// Sends through a remote `smser serve`.
+///
+/// The server also answers 200 when it could not confirm the send, so that
+/// webhook clients do not retry. Only the body tells the two apart.
+async fn send_remote(
+    client: &reqwest::Client,
+    url: &str,
+    payload: &serde_json::Value,
+) -> Result<RemoteSend, String> {
+    let res = client
+        .post(url)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to connect to remote server: {}", e))?;
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Error sending SMS via remote server: {} - {}",
+            status, body
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    if json["status"] == "success" {
+        return Ok(RemoteSend::Sent);
+    }
+    let detail = json["message"].as_str().unwrap_or(&body).to_string();
+    Ok(RemoteSend::Unconfirmed(detail))
+}
+
 pub async fn run() {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
@@ -336,17 +374,13 @@ pub async fn run() {
                     "client": client
                 });
 
-                match http_client.post(&url).json(&payload).send().await {
-                    Ok(res) => {
-                        if res.status().is_success() {
-                            println!("SMS sent successfully via remote server!");
-                        } else {
-                            let status = res.status();
-                            let body = res.text().await.unwrap_or_default();
-                            eprintln!("Error sending SMS via remote server: {} - {}", status, body);
-                        }
-                    }
-                    Err(e) => eprintln!("Failed to connect to remote server: {}", e),
+                match send_remote(&http_client, &url, &payload).await {
+                    Ok(RemoteSend::Sent) => println!("SMS sent successfully via remote server!"),
+                    Ok(RemoteSend::Unconfirmed(detail)) => eprintln!(
+                        "The remote server did not confirm that the SMS was sent: {}",
+                        detail
+                    ),
+                    Err(e) => eprintln!("{}", e),
                 }
             } else {
                 #[cfg(feature = "modem")]
@@ -356,9 +390,12 @@ pub async fn run() {
                         return;
                     }
                     let policy = modem::SendPolicy::default();
-                    match modem::send_sms_confirmed(&args.modem_url, &to, &message, &policy).await {
-                        Ok(modem::SendOutcome::Sent { .. }) => println!("SMS sent successfully!"),
-                        Ok(modem::SendOutcome::Unconfirmed { .. }) => eprintln!(
+                    match modem::send_sms_confirmed(&args.modem_url, &to, &message, &policy)
+                        .await
+                        .result
+                    {
+                        Ok(modem::SendOutcome::Sent) => println!("SMS sent successfully!"),
+                        Ok(modem::SendOutcome::Unconfirmed) => eprintln!(
                             "The modem accepted the SMS but did not report whether it was sent."
                         ),
                         Err(e) => eprintln!("Error sending SMS: {}", e),
@@ -622,7 +659,6 @@ pub async fn run() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(feature = "modem", feature = "server"))]
     use super::*;
     #[cfg(feature = "modem")]
     use crate::modem;
@@ -872,6 +908,46 @@ mod tests {
 
     // These tests rely on the modem being unavailable, which is typically true during CI/CD or local development without a modem.
     // They verify that the error handling paths are correctly triggered.
+
+    /// Answers one request with `body`, without needing the server feature.
+    async fn send_remote_against(status: &str, body: &str) -> Result<RemoteSend, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/send-sms", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // The request ends with the JSON body's closing brace.
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let payload = serde_json::json!({"to": "+447700900123", "message": "hi"});
+        send_remote(&reqwest::Client::new(), &url, &payload).await
+    }
+
+    #[tokio::test]
+    async fn test_send_remote() {
+        let sent = r#"{"status": "success", "message": "SMS sent successfully!"}"#;
+        assert_eq!(
+            send_remote_against("200 OK", sent).await,
+            Ok(RemoteSend::Sent)
+        );
+        let unconfirmed = r#"{"status": "unconfirmed", "message": "no result"}"#;
+        assert_eq!(
+            send_remote_against("200 OK", unconfirmed).await,
+            Ok(RemoteSend::Unconfirmed("no result".to_string()))
+        );
+        let err = send_remote_against("502 Bad Gateway", "modem failed")
+            .await
+            .unwrap_err();
+        assert!(err.contains("502") && err.contains("modem failed"), "{err}");
+    }
 
     #[tokio::test]
     #[cfg(feature = "modem")]

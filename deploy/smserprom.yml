@@ -28,4 +28,4 @@ groups:
           channel: email
         annotations:
           summary: "SMSER could not send an SMS"
-          description: "SMSER ({{ $labels.instance }}) failed to send at least one SMS in the last 30 minutes, after retrying. An alert may not have reached the phone."
+          description: "SMSER ({{ $labels.instance }}) failed to send at least one SMS in the last 30 minutes. An alert may not have reached the phone."

@@ -105,6 +105,8 @@ smser --remote-url http://smser-server:8080 receive --count 5
 smser --remote-url http://smser-server:8080 send --to +441234567890 --message "Hello!"
 ```
 
+While a server is running, send through it with `--remote-url`, not directly to the modem. The modem reports only its latest send, and `smser` keeps sends apart only within one process, so two programs sending at once can get each other's result.
+
 **Start the Server:**
 ```bash
 smser serve --port 8080
@@ -116,6 +118,7 @@ When running in server mode (`smser serve`), the following endpoints are availab
 
 *   **`POST /send-sms`**: Send a message.
     *   Body: `{"to": "+123...", "message": "Content"}`
+    *   Returns 200 with `"status": "success"` if the modem reported the message as sent, or `"status": "unconfirmed"` if it accepted the message but gave no clear result. Do not retry an unconfirmed message automatically: it may have been sent.
 *   **`GET /get-sms`**: Retrieve messages.
     *   Params: `count` (default 20), `box_type` (default LocalInbox).
 *   **`GET /metrics`**: Prometheus metrics endpoint.
@@ -233,9 +236,9 @@ smser serve \
 
 The `/metrics` endpoint exports the following Prometheus metrics:
 *   `smser_sms_sent_total`: SMS the modem reported as sent. The network took them; delivery to the phone is not checked.
-*   `smser_sms_failed_total`: Messages that could not be sent, after any retries. Alert on this through something other than SMS.
-*   `smser_sms_unconfirmed_total`: Messages the modem accepted without reporting a result. Not retried, because that could send them twice.
-*   `smser_sms_retries_total`: Extra send attempts after the modem reported a failure.
+*   `smser_sms_failed_total`: Messages that could not be sent. Failures the modem reports are retried first; a missing session or a rejected message is not. Alert on this through something other than SMS.
+*   `smser_sms_unconfirmed_total`: Messages the modem accepted without a result that clearly belongs to them. Not retried, because that could send them twice.
+*   `smser_sms_retries_total`: Extra send attempts after the modem reported a failure, whatever came of them.
 *   `smser_sms_stored`: Number of SMS messages stored on the SIM.
 *   `smser_sms_country_total`: Total SMS sent by destination country code.
 *   `smser_http_requests_total`: HTTP request counts by endpoint.

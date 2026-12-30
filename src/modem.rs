@@ -372,33 +372,42 @@ fn same_number(a: &str, b: &str) -> bool {
     !a.is_empty() && a == tail(b)
 }
 
-async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<SendStatus, Error> {
+async fn get_xml<T: serde::de::DeserializeOwned>(
+    modem_url: &str,
+    session_id: &str,
+    path: &str,
+) -> Result<T, Error> {
     let client = HttpClient::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let text = client
-        .get(format!("{}/api/sms/send-status", modem_url))
+        .get(format!("{}{}", modem_url, path))
         .header("Cookie", format!("SessionID={}", session_id))
         .send()
         .await?
         .text()
         .await?;
-    // Check for an error first: every field is optional, so an error document
-    // would otherwise parse as "pending".
+    // Check for an error first: where every field is optional, an error
+    // document would otherwise parse as an empty response.
     if let Ok(err) = from_str::<ModemErrorResponse>(&text) {
         return Err(Error::ModemError {
             code: err.code,
             message: err.message,
         });
     }
-    let response: SendStatusResponse = from_str(&text)?;
+    Ok(from_str(&text)?)
+}
+
+async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<SendStatus, Error> {
+    let response: SendStatusResponse =
+        get_xml(modem_url, session_id, "/api/sms/send-status").await?;
     Ok(response.status_for(to))
 }
 
 /// Timing for [`send_sms_confirmed`].
 #[derive(Debug, Clone)]
 pub struct SendPolicy {
-    /// Delay before each status check.
+    /// Delay between status checks.
     pub poll_interval: Duration,
     /// How long to wait for a result before giving up on knowing.
     pub poll_timeout: Duration,
@@ -420,13 +429,25 @@ impl Default for SendPolicy {
 pub enum SendOutcome {
     /// The modem reported the message as sent. This means the network took it,
     /// not that the phone received it.
-    Sent { attempts: u32 },
+    Sent,
     /// The modem accepted the message but no result could be read in time.
-    Unconfirmed { attempts: u32 },
+    Unconfirmed,
+}
+
+/// What came of [`send_sms_confirmed`].
+#[derive(Debug)]
+pub struct SendReport {
+    /// How often the message was handed to the modem, whatever the result.
+    pub attempts: u32,
+    pub result: Result<SendOutcome, Error>,
 }
 
 /// The modem reports only the status of its latest send, so a send and its
 /// confirmation must not overlap with another one.
+///
+/// This covers one process only. Another program sending through the same modem
+/// at the same time, including a second `smser` without `--remote-url`, can
+/// cause a wrong result. The README tells users not to do that.
 static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Sends an SMS, waits for the modem to report the result, and retries if it
@@ -439,26 +460,49 @@ pub async fn send_sms_confirmed(
     to: &str,
     message: &str,
     policy: &SendPolicy,
-) -> Result<SendOutcome, Error> {
+) -> SendReport {
     let mut attempts = 0;
+    let result = send_with_retries(modem_url, to, message, policy, &mut attempts).await;
+    SendReport { attempts, result }
+}
+
+async fn send_with_retries(
+    modem_url: &str,
+    to: &str,
+    message: &str,
+    policy: &SendPolicy,
+    attempts: &mut u32,
+) -> Result<SendOutcome, Error> {
+    let mut retry_delays = policy.retry_delays.iter();
     loop {
-        attempts += 1;
         // The lock is released between attempts so others can send.
         let status = {
             let _guard = SEND_LOCK.lock().await;
+            let before = Baseline::read(modem_url, to).await;
             let (session_id, token) = get_session_info(modem_url)
                 .await
                 .map_err(|e| Error::SessionUnavailable(Box::new(e)))?;
-            send_sms(modem_url, &session_id, &token, to, message, false).await?;
-            wait_for_result(modem_url, session_id, to, policy).await
+            *attempts += 1;
+            match send_sms(modem_url, &session_id, &token, to, message, false).await {
+                Ok(()) => wait_for_result(modem_url, session_id, to, before, policy).await,
+                // An earlier attempt is known to have failed, so report that
+                // rather than a rejected request, which callers do not retry.
+                Err(e @ Error::ModemError { .. }) if *attempts > 1 => {
+                    warn!("Modem rejected the retry: {}", e);
+                    return Err(Error::SendFailed {
+                        attempts: *attempts,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
         };
         match status {
-            SendStatus::Sent => return Ok(SendOutcome::Sent { attempts }),
+            SendStatus::Sent => return Ok(SendOutcome::Sent),
             SendStatus::Pending => {
                 warn!("Modem did not report whether the SMS was sent; not retrying");
-                return Ok(SendOutcome::Unconfirmed { attempts });
+                return Ok(SendOutcome::Unconfirmed);
             }
-            SendStatus::Failed => match policy.retry_delays.get(attempts as usize - 1) {
+            SendStatus::Failed => match retry_delays.next() {
                 Some(delay) => {
                     warn!(
                         "Modem failed to send the SMS (attempt {}), retrying in {:?}",
@@ -466,25 +510,102 @@ pub async fn send_sms_confirmed(
                     );
                     tokio::time::sleep(*delay).await;
                 }
-                None => return Err(Error::SendFailed { attempts }),
+                None => {
+                    return Err(Error::SendFailed {
+                        attempts: *attempts,
+                    });
+                }
             },
         }
     }
 }
 
-/// Polls until the modem reports a result. `Pending` means it never did.
+/// Message counts from `/api/sms/sms-count`. The modem files a message it sent
+/// in the outbox and one it could not send in the drafts.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename = "response")]
+struct SmsCounts {
+    #[serde(rename = "LocalOutbox")]
+    local_outbox: u32,
+    #[serde(rename = "LocalDraft")]
+    local_draft: u32,
+    #[serde(rename = "SimOutbox", default)]
+    sim_outbox: u32,
+    #[serde(rename = "SimDraft", default)]
+    sim_draft: u32,
+}
+
+impl SmsCounts {
+    /// Whether a message with this result was filed since `before`.
+    fn confirms(&self, status: SendStatus, before: &SmsCounts) -> bool {
+        match status {
+            SendStatus::Sent => {
+                self.local_outbox + self.sim_outbox > before.local_outbox + before.sim_outbox
+            }
+            SendStatus::Failed => {
+                self.local_draft + self.sim_draft > before.local_draft + before.sim_draft
+            }
+            SendStatus::Pending => false,
+        }
+    }
+}
+
+async fn get_sms_counts(modem_url: &str, session_id: &str) -> Result<SmsCounts, Error> {
+    get_xml(modem_url, session_id, "/api/sms/sms-count").await
+}
+
+/// The modem's state just before a send, used to tell the result of that send
+/// from one left over from an earlier message to the same number.
+///
+/// Anything that could not be read is `None`. That never stops a send, it only
+/// makes its result harder to confirm.
+#[derive(Debug, Default)]
+struct Baseline {
+    status: Option<SendStatus>,
+    counts: Option<SmsCounts>,
+}
+
+impl Baseline {
+    async fn read(modem_url: &str, to: &str) -> Self {
+        let Ok((session_id, _)) = get_session_info(modem_url).await else {
+            return Self::default();
+        };
+        Self {
+            status: get_send_status(modem_url, &session_id, to).await.ok(),
+            counts: get_sms_counts(modem_url, &session_id).await.ok(),
+        }
+    }
+}
+
+/// Polls until the modem reports a result for this send. `Pending` means it
+/// never did, or that the result might belong to an earlier send.
 async fn wait_for_result(
     modem_url: &str,
     mut session_id: String,
     to: &str,
+    before: Baseline,
     policy: &SendPolicy,
 ) -> SendStatus {
     let poll = async {
+        // The result that could be a leftover. `Pending` once there is none,
+        // because the modem has since dropped it.
+        let mut leftover = before.status;
         loop {
-            tokio::time::sleep(policy.poll_interval).await;
             match get_send_status(modem_url, &session_id, to).await {
-                Ok(SendStatus::Pending) => {}
-                Ok(done) => return done,
+                Ok(SendStatus::Pending) => leftover = Some(SendStatus::Pending),
+                Ok(status) => {
+                    // A result that differs from the one before the send is new.
+                    if leftover.is_some_and(|old| old != status) {
+                        return status;
+                    }
+                    // The same result again: new only if a message was filed.
+                    if let Some(counts_before) = &before.counts
+                        && let Ok(counts) = get_sms_counts(modem_url, &session_id).await
+                        && counts.confirms(status, counts_before)
+                    {
+                        return status;
+                    }
+                }
                 Err(e) => {
                     warn!("Could not read SMS send status: {}", e);
                     // The session may have expired.
@@ -493,6 +614,7 @@ async fn wait_for_result(
                     }
                 }
             }
+            tokio::time::sleep(policy.poll_interval).await;
         }
     };
     tokio::time::timeout(policy.poll_timeout, poll)
@@ -685,6 +807,20 @@ mod send_status_tests {
         // Left over from a send to someone else.
         assert_eq!(status(sent, "+447700900456"), SendStatus::Pending);
     }
+
+    #[test]
+    fn test_parse_sms_counts() {
+        // Seen on an E3372 on 2026-12-30.
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?><response><LocalUnread>26</LocalUnread><LocalInbox>35</LocalInbox><LocalOutbox>196</LocalOutbox><LocalDraft>14</LocalDraft><LocalDeleted>0</LocalDeleted><SimUnread>0</SimUnread><SimInbox>0</SimInbox><SimOutbox>0</SimOutbox><SimDraft>0</SimDraft><LocalMax>500</LocalMax><SimMax>20</SimMax><SimUsed>0</SimUsed><NewMsg>0</NewMsg></response>"#;
+        let before: SmsCounts = from_str(xml).unwrap();
+        assert_eq!((before.local_outbox, before.local_draft), (196, 14));
+        let after = SmsCounts {
+            local_draft: 15,
+            ..before
+        };
+        assert!(after.confirms(SendStatus::Failed, &before));
+        assert!(!after.confirms(SendStatus::Sent, &before));
+    }
 }
 
 // The fake modem needs axum, which only the server feature pulls in.
@@ -700,51 +836,123 @@ pub(crate) mod send_tests {
 
     pub(crate) const TO: &str = "+447700900123";
 
-    /// Each send takes the next scripted result; the last one repeats.
+    /// Each send takes the next scripted step; the last one repeats.
+    ///
+    /// - `sent`, `failed`: the result is there at once, with no pending phase.
+    /// - `late sent`, `late failed`: the previous status stays up for a while.
+    /// - `stuck`: accepted, but the previous status never changes.
+    /// - `pending`: the previous status is cleared and no result follows.
+    /// - `error`: accepted, but the status cannot be read.
+    /// - `rejected`: the modem refuses the message.
+    /// - `no session`: no session can be opened for this send.
     #[derive(Clone)]
-    pub(crate) struct FakeModem {
-        script: Arc<Vec<&'static str>>,
-        sends: Arc<Mutex<usize>>,
+    pub(crate) struct FakeModem(Arc<Mutex<FakeState>>);
+
+    struct FakeState {
+        script: Vec<&'static str>,
+        /// Steps taken, including rejected ones.
+        sends: usize,
+        /// Result shown by send-status: `sent`, `failed`, `error` or nothing.
+        shown: &'static str,
+        /// Result still to come, after this many more status reads.
+        upcoming: Option<(&'static str, u32)>,
+        outbox: u32,
+        drafts: u32,
+    }
+
+    impl FakeState {
+        fn step(&self, n: usize) -> &'static str {
+            self.script[n.min(self.script.len() - 1)]
+        }
+
+        fn finish(&mut self, result: &'static str) {
+            self.shown = result;
+            match result {
+                "sent" => self.outbox += 1,
+                "failed" => self.drafts += 1,
+                _ => {}
+            }
+        }
+
+        fn session(&self) -> &'static str {
+            if self.step(self.sends) == "no session" {
+                return "unavailable";
+            }
+            "<response><SesInfo>SessionID=s</SesInfo><TokInfo>t</TokInfo></response>"
+        }
+
+        fn send(&mut self) -> &'static str {
+            let step = self.step(self.sends);
+            self.sends += 1;
+            match step {
+                "rejected" => return "<error><code>113018</code><message></message></error>",
+                "late sent" => self.upcoming = Some(("sent", 3)),
+                "late failed" => self.upcoming = Some(("failed", 3)),
+                "stuck" => {}
+                result => self.finish(result),
+            }
+            "<response>OK</response>"
+        }
+
+        fn status(&mut self) -> String {
+            match self.upcoming.take() {
+                Some((result, 0)) => self.finish(result),
+                Some((result, n)) => self.upcoming = Some((result, n - 1)),
+                None => {}
+            }
+            let (suc, fail) = match self.shown {
+                "sent" => (TO, ""),
+                "failed" => ("", TO),
+                "error" => {
+                    return "<error><code>125002</code><message></message></error>".to_string();
+                }
+                _ => ("", ""),
+            };
+            format!(
+                "<response><Phone></Phone><SucPhone>{suc}</SucPhone>\
+                 <FailPhone>{fail}</FailPhone></response>"
+            )
+        }
+
+        fn counts(&self) -> String {
+            format!(
+                "<response><LocalOutbox>{}</LocalOutbox><LocalDraft>{}</LocalDraft></response>",
+                self.outbox, self.drafts
+            )
+        }
     }
 
     impl FakeModem {
         pub(crate) async fn start(script: &[&'static str]) -> (String, Self) {
-            let modem = FakeModem {
-                script: Arc::new(script.to_vec()),
-                sends: Arc::new(Mutex::new(0)),
-            };
+            Self::start_after("", script).await
+        }
+
+        /// Starts with `previous` left over from an earlier send to `TO`.
+        async fn start_after(previous: &'static str, script: &[&'static str]) -> (String, Self) {
+            let modem = FakeModem(Arc::new(Mutex::new(FakeState {
+                script: script.to_vec(),
+                sends: 0,
+                shown: previous,
+                upcoming: None,
+                outbox: 196,
+                drafts: 14,
+            })));
             let app = Router::new()
                 .route(
                     "/api/webserver/SesTokInfo",
-                    get(|| async {
-                        "<response><SesInfo>SessionID=s</SesInfo><TokInfo>t</TokInfo></response>"
-                    }),
+                    get(|State(m): State<FakeModem>| async move { m.0.lock().unwrap().session() }),
                 )
                 .route(
                     "/api/sms/send-sms",
-                    post(|State(m): State<FakeModem>| async move {
-                        *m.sends.lock().unwrap() += 1;
-                        "<response>OK</response>"
-                    }),
+                    post(|State(m): State<FakeModem>| async move { m.0.lock().unwrap().send() }),
                 )
                 .route(
                     "/api/sms/send-status",
-                    get(|State(m): State<FakeModem>| async move {
-                        let n = *m.sends.lock().unwrap();
-                        let (suc, fail) = match m.script[(n - 1).min(m.script.len() - 1)] {
-                            "sent" => (TO, ""),
-                            "failed" => ("", TO),
-                            "error" => {
-                                return "<error><code>125002</code><message></message></error>"
-                                    .to_string();
-                            }
-                            _ => ("", ""),
-                        };
-                        format!(
-                            "<response><Phone></Phone><SucPhone>{suc}</SucPhone>\
-                             <FailPhone>{fail}</FailPhone></response>"
-                        )
-                    }),
+                    get(|State(m): State<FakeModem>| async move { m.0.lock().unwrap().status() }),
+                )
+                .route(
+                    "/api/sms/sms-count",
+                    get(|State(m): State<FakeModem>| async move { m.0.lock().unwrap().counts() }),
                 )
                 .with_state(modem.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -753,8 +961,8 @@ pub(crate) mod send_tests {
             (url, modem)
         }
 
-        pub(crate) fn sends(&self) -> usize {
-            *self.sends.lock().unwrap()
+        fn sends(&self) -> usize {
+            self.0.lock().unwrap().sends
         }
     }
 
@@ -766,40 +974,101 @@ pub(crate) mod send_tests {
         }
     }
 
-    async fn run(script: &[&'static str]) -> (Result<SendOutcome, Error>, usize) {
-        let (url, modem) = FakeModem::start(script).await;
-        let result = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
-        (result, modem.sends())
+    /// Returns the result and checks that `attempts` matches what the modem saw.
+    async fn run_after(
+        previous: &'static str,
+        script: &[&'static str],
+    ) -> (Result<SendOutcome, Error>, u32) {
+        let (url, modem) = FakeModem::start_after(previous, script).await;
+        let report = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
+        assert_eq!(report.attempts as usize, modem.sends());
+        (report.result, report.attempts)
+    }
+
+    async fn run(script: &[&'static str]) -> (Result<SendOutcome, Error>, u32) {
+        run_after("", script).await
     }
 
     #[tokio::test]
     async fn test_confirmed_first_time() {
-        let (result, sends) = run(&["sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent { attempts: 1 });
-        assert_eq!(sends, 1);
+        let (result, attempts) = run(&["sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent);
+        assert_eq!(attempts, 1);
     }
 
     #[tokio::test]
     async fn test_failure_is_retried() {
-        let (result, sends) = run(&["failed", "sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent { attempts: 2 });
-        assert_eq!(sends, 2);
+        let (result, attempts) = run(&["failed", "sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent);
+        assert_eq!(attempts, 2);
     }
 
     #[tokio::test]
     async fn test_gives_up_after_all_retries() {
-        let (result, sends) = run(&["failed"]).await;
+        // Every retry follows a failure to the same number and never shows a
+        // pending phase, so only the draft count proves the result is new.
+        let (result, attempts) = run(&["failed"]).await;
         assert!(matches!(result, Err(Error::SendFailed { attempts: 3 })));
-        assert_eq!(sends, 3);
+        assert_eq!(attempts, 3);
     }
 
     #[tokio::test]
     async fn test_unknown_result_is_not_retried() {
         // Retrying could deliver the same message twice.
         for script in ["pending", "error"] {
-            let (result, sends) = run(&[script]).await;
-            assert_eq!(result.unwrap(), SendOutcome::Unconfirmed { attempts: 1 });
-            assert_eq!(sends, 1, "{script}");
+            let (result, attempts) = run(&[script]).await;
+            assert_eq!(result.unwrap(), SendOutcome::Unconfirmed, "{script}");
+            assert_eq!(attempts, 1, "{script}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_leftover_result_is_not_trusted() {
+        for previous in ["sent", "failed"] {
+            let (result, attempts) = run_after(previous, &["stuck"]).await;
+            assert_eq!(result.unwrap(), SendOutcome::Unconfirmed, "{previous}");
+            assert_eq!(attempts, 1, "{previous}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leftover_success_does_not_hide_failure() {
+        let (result, attempts) = run_after("sent", &["late failed", "sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent);
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn test_leftover_failure_does_not_cause_duplicate() {
+        let (result, attempts) = run_after("failed", &["late sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent);
+        assert_eq!(attempts, 1);
+        // The same during a retry sequence.
+        let (result, attempts) = run(&["failed", "late sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent);
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn test_repeated_success_without_pending_phase() {
+        let (result, attempts) = run_after("sent", &["sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent);
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn test_attempts_survive_a_later_error() {
+        let (result, attempts) = run(&["failed", "failed", "no session"]).await;
+        assert!(matches!(result, Err(Error::SessionUnavailable(_))));
+        assert_eq!(attempts, 2);
+
+        let (result, attempts) = run(&["failed", "rejected"]).await;
+        assert!(matches!(result, Err(Error::SendFailed { attempts: 2 })));
+        assert_eq!(attempts, 2);
+
+        // Rejected outright: nothing was tried before, so report it as it is.
+        let (result, attempts) = run(&["rejected"]).await;
+        assert!(matches!(result, Err(Error::ModemError { .. })));
+        assert_eq!(attempts, 1);
     }
 }

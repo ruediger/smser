@@ -265,8 +265,18 @@ pub async fn start_server(
                 loop {
                     match send_and_count(&bal_modem_url, &to, &cfg.request_text, &bal_policy).await
                     {
-                        Ok(_) => {
-                            info!("Balance request sent to {} for {}", to, cfg.provider);
+                        Ok(outcome) => {
+                            match outcome {
+                                SendOutcome::Sent => {
+                                    info!("Balance request sent to {} for {}", to, cfg.provider)
+                                }
+                                SendOutcome::Unconfirmed => warn!(
+                                    "Balance request to {} for {} accepted by the modem, \
+                                     but not confirmed as sent",
+                                    to, cfg.provider
+                                ),
+                            }
+                            // It may have gone out, so count it either way.
                             crate::balance::record_request_sent();
                         }
                         Err(e) => warn!("Balance request failed to send: {}", e),
@@ -999,28 +1009,18 @@ async fn send_and_count(
     message: &str,
     policy: &SendPolicy,
 ) -> Result<SendOutcome, ModemError> {
-    let result = modem::send_sms_confirmed(modem_url, to, message, policy).await;
-    let attempts = match &result {
-        Ok(SendOutcome::Sent { attempts }) => {
+    let report = modem::send_sms_confirmed(modem_url, to, message, policy).await;
+    match &report.result {
+        Ok(SendOutcome::Sent) => {
             counter!("smser_sms_sent_total").increment(1);
             counter!("smser_sms_country_total", "country_code" => extract_country_code(to))
                 .increment(1);
-            *attempts
         }
-        Ok(SendOutcome::Unconfirmed { attempts }) => {
-            counter!("smser_sms_unconfirmed_total").increment(1);
-            *attempts
-        }
-        Err(e) => {
-            counter!("smser_sms_failed_total").increment(1);
-            match e {
-                ModemError::SendFailed { attempts } => *attempts,
-                _ => 1,
-            }
-        }
-    };
-    counter!("smser_sms_retries_total").increment(u64::from(attempts.saturating_sub(1)));
-    result
+        Ok(SendOutcome::Unconfirmed) => counter!("smser_sms_unconfirmed_total").increment(1),
+        Err(_) => counter!("smser_sms_failed_total").increment(1),
+    }
+    counter!("smser_sms_retries_total").increment(u64::from(report.attempts.saturating_sub(1)));
+    report.result
 }
 
 fn unconfirmed_response() -> Json<serde_json::Value> {
@@ -1078,8 +1078,8 @@ async fn send_sms_handler(
     )
     .await
     {
-        Ok(SendOutcome::Unconfirmed { .. }) => Ok(unconfirmed_response()),
-        Ok(SendOutcome::Sent { .. }) => {
+        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
+        Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
                 info!(
                     "SMS sent successfully to {} (client: {})",
@@ -1139,8 +1139,8 @@ async fn alertmanager_handler(
     }
 
     match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
-        Ok(SendOutcome::Unconfirmed { .. }) => Ok(unconfirmed_response()),
-        Ok(SendOutcome::Sent { .. }) => {
+        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
+        Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
                 info!("Alert SMS sent successfully to {}: {:?}", to, message);
             } else {
@@ -1202,8 +1202,8 @@ async fn alertmanager_named_handler(
     }
 
     match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
-        Ok(SendOutcome::Unconfirmed { .. }) => Ok(unconfirmed_response()),
-        Ok(SendOutcome::Sent { .. }) => {
+        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
+        Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
                 info!(
                     "Alert SMS sent successfully to {} (receiver '{}'): {:?}",
@@ -1414,6 +1414,15 @@ mod tests {
         let (url, _) = FakeModem::start(&["failed", "sent"]).await;
         assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
         assert_eq!(value("smser_sms_retries_total"), retries + 1);
+
+        // The retry counts even though the sequence then breaks off.
+        let (url, _) = FakeModem::start(&["failed", "failed", "no session"]).await;
+        assert!(
+            send_and_count(&url, TO, "hi", &fast_policy())
+                .await
+                .is_err()
+        );
+        assert_eq!(value("smser_sms_retries_total"), retries + 2);
 
         let (url, _) = FakeModem::start(&["pending"]).await;
         assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
