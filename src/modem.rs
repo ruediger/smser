@@ -444,7 +444,7 @@ pub struct SendReport {
     pub result: Result<SendOutcome, Error>,
 }
 
-/// Serialises sends, and remembers per modem URL what it may still have to file.
+/// Serialises sends, and remembers the recent ones per modem URL.
 ///
 /// The modem reports only the status of its latest send, so a send and its
 /// confirmation must not overlap with another one.
@@ -452,23 +452,71 @@ pub struct SendReport {
 /// This covers one process only. Another program sending through the same modem
 /// at the same time, including a second `smser` without `--remote-url`, can
 /// cause a wrong result. The README tells users not to do that.
-static SENDS: LazyLock<tokio::sync::Mutex<HashMap<String, Filing>>> =
+static SENDS: LazyLock<tokio::sync::Mutex<HashMap<String, Ledger>>> =
     LazyLock::new(Default::default);
 
-/// How long the modem may take to file a message. An assumption: it only has to
-/// be longer than the real delay. Afterwards a missing message no longer
-/// counts as outstanding, for example because somebody deleted some.
-const FILING_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long after a send the modem may still report its result or file it. An
+/// assumption: it only has to be longer than the real delay.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Tracks messages the modem took but may not have filed yet.
+/// Messages the modem took that could still change its status or counts, and so
+/// be mistaken for the result of a later send.
 ///
-/// A result can be reported before the message is counted, so an increase in
-/// the counts may belong to an earlier send.
-#[derive(Debug, Clone, Copy)]
-struct Filing {
-    /// Messages in the outbox and drafts once all are filed, if known.
-    expected_total: Option<u32>,
-    last_send: Instant,
+/// The modem can report a result before it counts the message, and can report
+/// it after we stopped waiting.
+#[derive(Debug, Default)]
+struct Ledger {
+    unsettled: Vec<Submission>,
+    /// Messages in the outbox and drafts when last read.
+    counted: Option<u32>,
+}
+
+#[derive(Debug)]
+struct Submission {
+    to: String,
+    at: Instant,
+    /// Whether its result was seen. It may still have to be counted.
+    resolved: bool,
+}
+
+impl Ledger {
+    /// Drops messages that have been counted since the last call, and those too
+    /// old to matter.
+    fn settle(&mut self, counts: Option<&SmsCounts>, now: Instant) {
+        if let Some(counts) = counts {
+            let total = counts.total();
+            let filed = self.counted.map_or(0, |old| total.saturating_sub(old));
+            for _ in 0..filed {
+                // Which one was filed is unknown. Keep those without a result,
+                // as they do more harm, then the oldest. Keeping newer ones
+                // would let a single miscount live on for as long as there is
+                // traffic, instead of ageing out.
+                let resolved = self.unsettled.iter().rposition(|s| s.resolved);
+                match resolved {
+                    Some(i) => drop(self.unsettled.remove(i)),
+                    None => drop(self.unsettled.pop()),
+                }
+            }
+            self.counted = Some(total);
+        }
+        self.unsettled
+            .retain(|s| now.saturating_duration_since(s.at) < SETTLE_TIMEOUT);
+    }
+
+    fn submitted(&mut self, to: &str, now: Instant) {
+        self.unsettled.push(Submission {
+            to: to.to_string(),
+            at: now,
+            resolved: false,
+        });
+    }
+
+    /// Whether a result for `to` could still come from an earlier send.
+    fn awaits_result(&self, to: &str) -> bool {
+        self.unsettled
+            .iter()
+            .any(|s| !s.resolved && same_number(&s.to, to))
+    }
 }
 
 /// Sends an SMS, waits for the modem to report the result, and retries if it
@@ -499,11 +547,8 @@ async fn send_with_retries(
         // The lock is released between attempts so others can send.
         let status = {
             let mut sends = SENDS.lock().await;
-            let earlier = sends
-                .get(modem_url)
-                .copied()
-                .filter(|f| f.last_send.elapsed() < FILING_TIMEOUT);
-            let before = Baseline::read(modem_url, to, earlier).await;
+            let ledger = sends.entry(modem_url.to_string()).or_default();
+            let before = Baseline::read(modem_url, to, ledger).await;
             let (session_id, token) = get_session_info(modem_url)
                 .await
                 .map_err(|e| Error::SessionUnavailable(Box::new(e)))?;
@@ -511,14 +556,16 @@ async fn send_with_retries(
             let sent = send_sms(modem_url, &session_id, &token, to, message, false).await;
             // On any other error the modem may still have taken the message.
             if !matches!(sent, Err(Error::ModemError { .. })) {
-                let filing = Filing {
-                    expected_total: before.counts.map(|c| c.total() + before.unfiled + 1),
-                    last_send: Instant::now(),
-                };
-                sends.insert(modem_url.to_string(), filing);
+                ledger.submitted(to, Instant::now());
             }
             match sent {
-                Ok(()) => wait_for_result(modem_url, session_id, to, before, policy).await,
+                Ok(()) => {
+                    let result = wait_for_result(modem_url, session_id, to, before, policy).await;
+                    if let Some(submission) = ledger.unsettled.last_mut() {
+                        submission.resolved = result.is_some();
+                    }
+                    result
+                }
                 // An earlier attempt is known to have failed, so report that
                 // rather than a rejected request, which callers do not retry.
                 Err(e @ Error::ModemError { .. }) if *attempts > 1 => {
@@ -604,32 +651,32 @@ struct Baseline {
     counts: Option<SmsCounts>,
     /// Earlier messages that may still be added to the counts.
     unfiled: u32,
+    /// An earlier send to this number may still report its result, so a change
+    /// of status proves nothing.
+    awaits_earlier: bool,
 }
 
 impl Baseline {
-    async fn read(modem_url: &str, to: &str, earlier: Option<Filing>) -> Self {
-        let Ok((session_id, _)) = get_session_info(modem_url).await else {
-            return Self::default();
+    async fn read(modem_url: &str, to: &str, ledger: &mut Ledger) -> Self {
+        let (status, counts) = match get_session_info(modem_url).await {
+            Ok((session_id, _)) => (
+                get_send_status(modem_url, &session_id, to).await.ok(),
+                get_sms_counts(modem_url, &session_id).await.ok(),
+            ),
+            Err(_) => (None, None),
         };
-        let status = get_send_status(modem_url, &session_id, to).await.ok();
-        let counts = get_sms_counts(modem_url, &session_id).await.ok();
-        let (counts, unfiled) = match (counts, earlier) {
-            (Some(counts), None) => (Some(counts), 0),
-            (
-                Some(counts),
-                Some(Filing {
-                    expected_total: Some(expected),
-                    ..
-                }),
-            ) => (Some(counts), expected.saturating_sub(counts.total())),
-            // Unknown how many are outstanding, so the counts prove nothing.
-            _ => (None, 0),
-        };
+        ledger.settle(counts.as_ref(), Instant::now());
         Self {
             status,
             counts,
-            unfiled,
+            unfiled: ledger.unsettled.len() as u32,
+            awaits_earlier: ledger.awaits_result(to),
         }
+    }
+
+    /// Whether a change from the status before the send must be due to it.
+    fn status_is_usable(&self) -> bool {
+        !self.awaits_earlier && !matches!(self.status, None | Some(SendStatus::Sending))
     }
 
     /// Whether more messages were filed with this result than earlier sends can
@@ -658,8 +705,8 @@ async fn wait_for_result(
                 Ok(SendStatus::Sent) => Some((SendStatus::Sent, SendResult::Sent)),
                 Ok(SendStatus::Failed) => Some((SendStatus::Failed, SendResult::Failed)),
                 Ok(SendStatus::Sending) => {
-                    // Unless an earlier send was, or may have been, in progress.
-                    seen_sending = !matches!(before.status, None | Some(SendStatus::Sending));
+                    // Unless it may be an earlier send that is in progress.
+                    seen_sending = before.status_is_usable();
                     None
                 }
                 // Says nothing about this send, so an old result stays suspect.
@@ -674,8 +721,7 @@ async fn wait_for_result(
                 }
             };
             if let Some((status, result)) = result {
-                let changed = !matches!(before.status, None | Some(SendStatus::Sending))
-                    && before.status != Some(status);
+                let changed = before.status_is_usable() && before.status != Some(status);
                 if seen_sending || changed {
                     return result;
                 }
@@ -886,6 +932,65 @@ mod send_status_tests {
         assert_eq!(status(sent, "+447700900456"), SendStatus::Unrelated);
     }
 
+    const NUMBER: &str = "+447700900123";
+
+    fn counts(total: u32) -> SmsCounts {
+        SmsCounts {
+            local_outbox: total,
+            local_draft: 0,
+            sim_outbox: 0,
+            sim_draft: 0,
+        }
+    }
+
+    #[test]
+    fn test_ledger_recovers_from_a_missed_count_under_traffic() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut ledger = Ledger::default();
+        // The counts cannot be read before the first send.
+        ledger.settle(None, at(0));
+        ledger.submitted(NUMBER, at(0));
+        ledger.unsettled[0].resolved = true;
+        // Healthy sends every five minutes, each filed at once.
+        for (i, expected) in [(1, 1), (2, 0), (3, 0), (4, 0)] {
+            ledger.settle(Some(&counts(10 + i)), at(300 * u64::from(i)));
+            assert_eq!(ledger.unsettled.len(), expected, "send {i}");
+            ledger.submitted(NUMBER, at(300 * u64::from(i)));
+            ledger.unsettled.last_mut().unwrap().resolved = true;
+        }
+    }
+
+    #[test]
+    fn test_ledger_keeps_counting_across_a_missed_read() {
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        ledger.settle(Some(&counts(10)), now);
+        ledger.submitted(NUMBER, now);
+        ledger.settle(None, now);
+        ledger.submitted(NUMBER, now);
+        ledger.settle(Some(&counts(11)), now);
+        assert_eq!(ledger.unsettled.len(), 1);
+        ledger.settle(Some(&counts(12)), now);
+        assert!(ledger.unsettled.is_empty());
+    }
+
+    #[test]
+    fn test_ledger_keeps_sends_without_a_result() {
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        ledger.settle(Some(&counts(10)), now);
+        ledger.submitted(NUMBER, now);
+        ledger.submitted(NUMBER, now);
+        ledger.unsettled[1].resolved = true;
+        // Either may have been filed.
+        ledger.settle(Some(&counts(11)), now);
+        assert!(ledger.awaits_result("07700 900123"));
+        assert!(!ledger.awaits_result("+447700900456"));
+        ledger.settle(None, now + SETTLE_TIMEOUT);
+        assert!(!ledger.awaits_result(NUMBER));
+    }
+
     #[test]
     fn test_other_replies_are_not_a_status() {
         for body in super::NOT_A_STATUS {
@@ -942,6 +1047,7 @@ pub(crate) mod send_tests {
     ///   but the counts follow only during the next send.
     /// - `sending, sent`: shown as in progress first, and never filed.
     /// - `sent, not filed`: no pending phase, and never filed.
+    /// - `sending, sent late`: shown as in progress only after a while, then sent.
     /// - `rejected`: the modem refuses the message.
     /// - `no session`: no session can be opened for this send.
     #[derive(Clone)]
@@ -957,6 +1063,8 @@ pub(crate) mod send_tests {
         upcoming: Option<(&'static str, u32)>,
         /// Results still to be counted, after this many more count reads.
         unfiled: Vec<(&'static str, u32)>,
+        /// How many of the next count reads fail.
+        count_errors: u32,
         /// Bodies to answer the next status reads with, instead of the status.
         /// `503` is an HTTP error around an otherwise valid reply.
         replies: VecDeque<Option<&'static str>>,
@@ -1010,6 +1118,10 @@ pub(crate) mod send_tests {
                     self.shown = "sending";
                     self.upcoming = Some(("sent, not filed", 1));
                 }
+                "sending, sent late" => {
+                    self.shown = "";
+                    self.upcoming = Some(("sending", 2));
+                }
                 result => self.finish(result),
             }
             "<response>OK</response>"
@@ -1024,6 +1136,10 @@ pub(crate) mod send_tests {
             }
             match self.upcoming.take() {
                 Some(("sent, not filed", 0)) => self.shown = "sent",
+                Some(("sending", 0)) => {
+                    self.shown = "sending";
+                    self.upcoming = Some(("sent", 1));
+                }
                 Some((result, 0)) => self.finish(result),
                 Some((result, n)) => self.upcoming = Some((result, n - 1)),
                 None => {}
@@ -1049,6 +1165,10 @@ pub(crate) mod send_tests {
         }
 
         fn counts(&mut self) -> String {
+            if self.count_errors > 0 {
+                self.count_errors -= 1;
+                return "<error><code>125002</code><message></message></error>".to_string();
+            }
             for (result, reads) in std::mem::take(&mut self.unfiled) {
                 match reads {
                     0 => self.file(result),
@@ -1075,6 +1195,7 @@ pub(crate) mod send_tests {
                 shown: previous,
                 upcoming: None,
                 unfiled: Vec::new(),
+                count_errors: 0,
                 replies: VecDeque::new(),
                 outbox: 196,
                 drafts: 14,
@@ -1099,6 +1220,8 @@ pub(crate) mod send_tests {
                 .with_state(modem.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
+            // An earlier test may have used the same port.
+            SENDS.lock().await.remove(&url);
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             (url, modem)
         }
@@ -1266,5 +1389,56 @@ pub(crate) mod send_tests {
         let (result, attempts) = run_after("sending", &["sent, not filed"]).await;
         assert_eq!(result.unwrap(), SendOutcome::Unconfirmed);
         assert_eq!(attempts, 1);
+    }
+
+    /// Gives up after one status read, before a late result is there.
+    fn impatient_policy() -> SendPolicy {
+        SendPolicy {
+            poll_interval: Duration::from_secs(1),
+            ..fast_policy()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_result_after_timeout_does_not_count_for_the_next_send() {
+        for late in ["late sent", "late failed", "sending, sent late"] {
+            let (url, modem) = FakeModem::start(&[late, "stuck"]).await;
+            let first = send_sms_confirmed(&url, TO, "one", &impatient_policy()).await;
+            assert_eq!(first.result.unwrap(), SendOutcome::Unconfirmed, "{late}");
+            let second = send_sms_confirmed(&url, TO, "two", &fast_policy()).await;
+            assert_eq!(second.result.unwrap(), SendOutcome::Unconfirmed, "{late}");
+            assert_eq!(second.attempts, 1, "{late}");
+            assert_eq!(modem.sends(), 2, "{late}");
+            assert!(modem.0.lock().unwrap().upcoming.is_none(), "{late}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_send_after_timeout_is_confirmed_by_counts() {
+        // Both are filed during the second send, so it must be one of them.
+        let (url, _) = FakeModem::start(&["late sent", "sent"]).await;
+        let first = send_sms_confirmed(&url, TO, "one", &impatient_policy()).await;
+        assert_eq!(first.result.unwrap(), SendOutcome::Unconfirmed);
+        let second = send_sms_confirmed(&url, TO, "two", &fast_policy()).await;
+        assert_eq!(second.result.unwrap(), SendOutcome::Sent);
+    }
+
+    #[tokio::test]
+    async fn test_missed_count_is_forgotten_under_traffic() {
+        let (url, modem) = FakeModem::start_after("sent", &["sent"]).await;
+        modem.0.lock().unwrap().count_errors = u32::MAX;
+        let mut outcomes = Vec::new();
+        for _ in 0..6 {
+            let report = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
+            outcomes.push(report.result.unwrap());
+            modem.0.lock().unwrap().count_errors = 0;
+            // Five minutes pass.
+            for s in &mut SENDS.lock().await.get_mut(&url).unwrap().unsettled {
+                s.at -= Duration::from_secs(300);
+            }
+        }
+        // Unsure for as long as the uncounted message may matter, no longer.
+        assert_eq!(outcomes[0], SendOutcome::Unconfirmed);
+        assert_eq!(outcomes[3..], [SendOutcome::Sent; 3], "{outcomes:?}");
     }
 }
