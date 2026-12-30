@@ -2,6 +2,8 @@ use quick_xml::de::from_str;
 use quick_xml::se::to_string;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tracing::warn;
 
 // Re-export types for backwards compatibility
 pub use crate::types::{BoxType, Priority, SmsMessage, SmsStat, SmsType, SortType};
@@ -18,8 +20,18 @@ pub enum Error {
     ReqwestError(reqwest::Error),
     XmlParseError(quick_xml::DeError),
     XmlSerializeError(quick_xml::SeError),
-    ModemError { code: i32, message: String },
+    ModemError {
+        code: i32,
+        message: String,
+    },
     SessionError(String),
+    /// No session could be opened, so nothing was handed to the modem.
+    SessionUnavailable(Box<Error>),
+    /// The modem accepted the message but reported, on every attempt, that it
+    /// could not send it.
+    SendFailed {
+        attempts: u32,
+    },
     Other(String),
 }
 
@@ -33,6 +45,14 @@ impl std::fmt::Display for Error {
                 write!(f, "Modem error code {}: {}", code, message)
             }
             Error::SessionError(msg) => write!(f, "Session error: {}", msg),
+            Error::SessionUnavailable(e) => write!(f, "Failed to get session info: {}", e),
+            Error::SendFailed { attempts } => {
+                write!(
+                    f,
+                    "Modem could not send the SMS after {} attempt(s)",
+                    attempts
+                )
+            }
             Error::Other(msg) => write!(f, "Other error: {}", msg),
         }
     }
@@ -233,7 +253,10 @@ pub async fn get_session_info(modem_url: &str) -> Result<(String, String), Error
     }
 }
 
-/// Sends an SMS message via the modem.
+/// Hands an SMS to the modem.
+///
+/// `Ok` only means the modem *accepted* the message. It sends asynchronously
+/// and may still fail; use [`send_sms_confirmed`] to find out.
 pub async fn send_sms(
     modem_url: &str,
     session_id: &str,
@@ -296,6 +319,185 @@ pub async fn send_sms(
             }
         }
     }
+}
+
+/// Result of the most recent send, from `/api/sms/send-status`.
+///
+/// While sending, `Phone` holds the recipient. Afterwards the number moves to
+/// `SucPhone` or `FailPhone`. Unused elements are present but empty.
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(rename = "response")]
+struct SendStatusResponse {
+    #[serde(rename = "SucPhone", default)]
+    suc_phone: Option<String>,
+    #[serde(rename = "FailPhone", default)]
+    fail_phone: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SendStatus {
+    Pending,
+    Sent,
+    Failed,
+}
+
+impl SendStatusResponse {
+    /// Status of the send to `to`. A result for another number is a leftover
+    /// from an earlier send, so it counts as pending.
+    fn status_for(&self, to: &str) -> SendStatus {
+        let lists = |field: &Option<String>| {
+            field
+                .as_deref()
+                .unwrap_or("")
+                .split([',', ';'])
+                .any(|phone| same_number(phone, to))
+        };
+        if lists(&self.fail_phone) {
+            SendStatus::Failed
+        } else if lists(&self.suc_phone) {
+            SendStatus::Sent
+        } else {
+            SendStatus::Pending
+        }
+    }
+}
+
+/// Compares the last nine digits, so `07700 900123` equals `+447700900123`.
+fn same_number(a: &str, b: &str) -> bool {
+    let tail = |s: &str| -> String {
+        let digits: Vec<char> = s.chars().filter(char::is_ascii_digit).collect();
+        digits[digits.len().saturating_sub(9)..].iter().collect()
+    };
+    let a = tail(a);
+    !a.is_empty() && a == tail(b)
+}
+
+async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<SendStatus, Error> {
+    let client = HttpClient::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let text = client
+        .get(format!("{}/api/sms/send-status", modem_url))
+        .header("Cookie", format!("SessionID={}", session_id))
+        .send()
+        .await?
+        .text()
+        .await?;
+    // Check for an error first: every field is optional, so an error document
+    // would otherwise parse as "pending".
+    if let Ok(err) = from_str::<ModemErrorResponse>(&text) {
+        return Err(Error::ModemError {
+            code: err.code,
+            message: err.message,
+        });
+    }
+    let response: SendStatusResponse = from_str(&text)?;
+    Ok(response.status_for(to))
+}
+
+/// Timing for [`send_sms_confirmed`].
+#[derive(Debug, Clone)]
+pub struct SendPolicy {
+    /// Delay before each status check.
+    pub poll_interval: Duration,
+    /// How long to wait for a result before giving up on knowing.
+    pub poll_timeout: Duration,
+    /// Pause before each retry. Its length is the number of retries.
+    pub retry_delays: Vec<Duration>,
+}
+
+impl Default for SendPolicy {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(1),
+            poll_timeout: Duration::from_secs(30),
+            retry_delays: vec![Duration::from_secs(5), Duration::from_secs(15)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SendOutcome {
+    /// The modem reported the message as sent. This means the network took it,
+    /// not that the phone received it.
+    Sent { attempts: u32 },
+    /// The modem accepted the message but no result could be read in time.
+    Unconfirmed { attempts: u32 },
+}
+
+/// The modem reports only the status of its latest send, so a send and its
+/// confirmation must not overlap with another one.
+static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Sends an SMS, waits for the modem to report the result, and retries if it
+/// failed.
+///
+/// Only a failure *reported by the modem* is retried. If the result is unknown
+/// the message may well have gone out, and retrying would send it twice.
+pub async fn send_sms_confirmed(
+    modem_url: &str,
+    to: &str,
+    message: &str,
+    policy: &SendPolicy,
+) -> Result<SendOutcome, Error> {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        // The lock is released between attempts so others can send.
+        let status = {
+            let _guard = SEND_LOCK.lock().await;
+            let (session_id, token) = get_session_info(modem_url)
+                .await
+                .map_err(|e| Error::SessionUnavailable(Box::new(e)))?;
+            send_sms(modem_url, &session_id, &token, to, message, false).await?;
+            wait_for_result(modem_url, session_id, to, policy).await
+        };
+        match status {
+            SendStatus::Sent => return Ok(SendOutcome::Sent { attempts }),
+            SendStatus::Pending => {
+                warn!("Modem did not report whether the SMS was sent; not retrying");
+                return Ok(SendOutcome::Unconfirmed { attempts });
+            }
+            SendStatus::Failed => match policy.retry_delays.get(attempts as usize - 1) {
+                Some(delay) => {
+                    warn!(
+                        "Modem failed to send the SMS (attempt {}), retrying in {:?}",
+                        attempts, delay
+                    );
+                    tokio::time::sleep(*delay).await;
+                }
+                None => return Err(Error::SendFailed { attempts }),
+            },
+        }
+    }
+}
+
+/// Polls until the modem reports a result. `Pending` means it never did.
+async fn wait_for_result(
+    modem_url: &str,
+    mut session_id: String,
+    to: &str,
+    policy: &SendPolicy,
+) -> SendStatus {
+    let poll = async {
+        loop {
+            tokio::time::sleep(policy.poll_interval).await;
+            match get_send_status(modem_url, &session_id, to).await {
+                Ok(SendStatus::Pending) => {}
+                Ok(done) => return done,
+                Err(e) => {
+                    warn!("Could not read SMS send status: {}", e);
+                    // The session may have expired.
+                    if let Ok((fresh, _)) = get_session_info(modem_url).await {
+                        session_id = fresh;
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(policy.poll_timeout, poll)
+        .await
+        .unwrap_or(SendStatus::Pending)
 }
 
 /// SIM state reported by `/api/pin/status`. The modem uses a numeric code;
@@ -459,5 +661,145 @@ mod health_tests {
             signal_bars: 0,
         };
         assert!(unregistered.sim_ready() && !unregistered.has_signal());
+    }
+}
+
+#[cfg(test)]
+mod send_status_tests {
+    use super::*;
+
+    fn status(xml: &str, to: &str) -> SendStatus {
+        from_str::<SendStatusResponse>(xml).unwrap().status_for(to)
+    }
+
+    #[test]
+    fn test_parse_send_status() {
+        // Shape of the real responses, seen on an E3372 on 2026-12-30.
+        let failed = r#"<?xml version="1.0" encoding="utf-8"?><response><Phone></Phone><SucPhone></SucPhone><FailPhone>+447700900123</FailPhone><TotalCount>1</TotalCount><CurIndex>1</CurIndex></response>"#;
+        let sent = r#"<?xml version="1.0" encoding="utf-8"?><response><Phone></Phone><SucPhone>+447700900123</SucPhone><FailPhone></FailPhone><TotalCount>1</TotalCount><CurIndex>1</CurIndex></response>"#;
+        let sending = r#"<response><Phone>+447700900123</Phone><SucPhone></SucPhone><FailPhone></FailPhone><TotalCount>1</TotalCount><CurIndex>1</CurIndex></response>"#;
+        assert_eq!(status(failed, "+447700900123"), SendStatus::Failed);
+        assert_eq!(status(sent, "+44 7700 900123"), SendStatus::Sent);
+        assert_eq!(status(sent, "07700900123"), SendStatus::Sent);
+        assert_eq!(status(sending, "+447700900123"), SendStatus::Pending);
+        // Left over from a send to someone else.
+        assert_eq!(status(sent, "+447700900456"), SendStatus::Pending);
+    }
+}
+
+// The fake modem needs axum, which only the server feature pulls in.
+#[cfg(all(test, feature = "server"))]
+pub(crate) mod send_tests {
+    use super::*;
+    use axum::{
+        Router,
+        extract::State,
+        routing::{get, post},
+    };
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) const TO: &str = "+447700900123";
+
+    /// Each send takes the next scripted result; the last one repeats.
+    #[derive(Clone)]
+    pub(crate) struct FakeModem {
+        script: Arc<Vec<&'static str>>,
+        sends: Arc<Mutex<usize>>,
+    }
+
+    impl FakeModem {
+        pub(crate) async fn start(script: &[&'static str]) -> (String, Self) {
+            let modem = FakeModem {
+                script: Arc::new(script.to_vec()),
+                sends: Arc::new(Mutex::new(0)),
+            };
+            let app = Router::new()
+                .route(
+                    "/api/webserver/SesTokInfo",
+                    get(|| async {
+                        "<response><SesInfo>SessionID=s</SesInfo><TokInfo>t</TokInfo></response>"
+                    }),
+                )
+                .route(
+                    "/api/sms/send-sms",
+                    post(|State(m): State<FakeModem>| async move {
+                        *m.sends.lock().unwrap() += 1;
+                        "<response>OK</response>"
+                    }),
+                )
+                .route(
+                    "/api/sms/send-status",
+                    get(|State(m): State<FakeModem>| async move {
+                        let n = *m.sends.lock().unwrap();
+                        let (suc, fail) = match m.script[(n - 1).min(m.script.len() - 1)] {
+                            "sent" => (TO, ""),
+                            "failed" => ("", TO),
+                            "error" => {
+                                return "<error><code>125002</code><message></message></error>"
+                                    .to_string();
+                            }
+                            _ => ("", ""),
+                        };
+                        format!(
+                            "<response><Phone></Phone><SucPhone>{suc}</SucPhone>\
+                             <FailPhone>{fail}</FailPhone></response>"
+                        )
+                    }),
+                )
+                .with_state(modem.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (url, modem)
+        }
+
+        pub(crate) fn sends(&self) -> usize {
+            *self.sends.lock().unwrap()
+        }
+    }
+
+    pub(crate) fn fast_policy() -> SendPolicy {
+        SendPolicy {
+            poll_interval: Duration::from_millis(5),
+            poll_timeout: Duration::from_millis(300),
+            retry_delays: vec![Duration::from_millis(5); 2],
+        }
+    }
+
+    async fn run(script: &[&'static str]) -> (Result<SendOutcome, Error>, usize) {
+        let (url, modem) = FakeModem::start(script).await;
+        let result = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
+        (result, modem.sends())
+    }
+
+    #[tokio::test]
+    async fn test_confirmed_first_time() {
+        let (result, sends) = run(&["sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent { attempts: 1 });
+        assert_eq!(sends, 1);
+    }
+
+    #[tokio::test]
+    async fn test_failure_is_retried() {
+        let (result, sends) = run(&["failed", "sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent { attempts: 2 });
+        assert_eq!(sends, 2);
+    }
+
+    #[tokio::test]
+    async fn test_gives_up_after_all_retries() {
+        let (result, sends) = run(&["failed"]).await;
+        assert!(matches!(result, Err(Error::SendFailed { attempts: 3 })));
+        assert_eq!(sends, 3);
+    }
+
+    #[tokio::test]
+    async fn test_unknown_result_is_not_retried() {
+        // Retrying could deliver the same message twice.
+        for script in ["pending", "error"] {
+            let (result, sends) = run(&[script]).await;
+            assert_eq!(result.unwrap(), SendOutcome::Unconfirmed { attempts: 1 });
+            assert_eq!(sends, 1, "{script}");
+        }
     }
 }

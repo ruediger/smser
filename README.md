@@ -232,7 +232,10 @@ smser serve \
 ## Monitoring
 
 The `/metrics` endpoint exports the following Prometheus metrics:
-*   `smser_sms_sent_total`: Total SMS sent.
+*   `smser_sms_sent_total`: SMS the modem reported as sent. The network took them; delivery to the phone is not checked.
+*   `smser_sms_failed_total`: Messages that could not be sent, after any retries. Alert on this through something other than SMS.
+*   `smser_sms_unconfirmed_total`: Messages the modem accepted without reporting a result. Not retried, because that could send them twice.
+*   `smser_sms_retries_total`: Extra send attempts after the modem reported a failure.
 *   `smser_sms_stored`: Number of SMS messages stored on the SIM.
 *   `smser_sms_country_total`: Total SMS sent by destination country code.
 *   `smser_http_requests_total`: HTTP request counts by endpoint.

@@ -20,3 +20,12 @@ groups:
         annotations:
           summary: "SMSER has reached 90% of daily limit"
           description: "SMSER ({{ $labels.instance }}) has reached 90% of the daily limit"
+      # Must not be routed through smser itself: use email or another channel.
+      - alert: SMSERSendFailed
+        expr: increase(smser_sms_failed_total[30m]) > 0
+        labels:
+          severity: warning
+          channel: email
+        annotations:
+          summary: "SMSER could not send an SMS"
+          description: "SMSER ({{ $labels.instance }}) failed to send at least one SMS in the last 30 minutes, after retrying. An alert may not have reached the phone."

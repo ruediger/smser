@@ -351,31 +351,16 @@ pub async fn run() {
             } else {
                 #[cfg(feature = "modem")]
                 {
-                    let (session_id, token) = match modem::get_session_info(&args.modem_url).await {
-                        Ok((s, t)) => (s, t),
-                        Err(e) => {
-                            eprintln!("Error getting session info: {}", e);
-                            return;
-                        }
-                    };
-
-                    match modem::send_sms(
-                        &args.modem_url,
-                        &session_id,
-                        &token,
-                        &to,
-                        &message,
-                        dry_run,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            if dry_run {
-                                println!("DRY RUN: Not sending message.");
-                            } else {
-                                println!("SMS sent successfully!");
-                            }
-                        }
+                    if dry_run {
+                        println!("DRY RUN: Not sending message.");
+                        return;
+                    }
+                    let policy = modem::SendPolicy::default();
+                    match modem::send_sms_confirmed(&args.modem_url, &to, &message, &policy).await {
+                        Ok(modem::SendOutcome::Sent { .. }) => println!("SMS sent successfully!"),
+                        Ok(modem::SendOutcome::Unconfirmed { .. }) => eprintln!(
+                            "The modem accepted the SMS but did not report whether it was sent."
+                        ),
                         Err(e) => eprintln!("Error sending SMS: {}", e),
                     }
                 }
