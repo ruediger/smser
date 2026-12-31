@@ -398,10 +398,11 @@ async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<
 /// Timing for [`send_sms_confirmed`].
 #[derive(Debug, Clone)]
 pub struct SendPolicy {
-    /// Delay between status checks.
+    /// Delay between status checks once the send is in progress. Checks are more
+    /// frequent before that.
     pub poll_interval: Duration,
     /// How long to wait for a result before giving up on knowing. Without a
-    /// signal an E3372 takes 33 s to report a failure, so this must be longer.
+    /// signal an E3372 takes up to 41 s to report a failure, so this must be longer.
     pub poll_timeout: Duration,
     /// Pause before each retry. Its length is the number of retries.
     pub retry_delays: Vec<Duration>,
@@ -521,6 +522,9 @@ async fn send_with_retries(
     }
 }
 
+/// Delay between status checks until the send is seen in progress.
+const START_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// A final result of one send.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SendResult {
@@ -534,9 +538,10 @@ enum SendResult {
 /// The modem keeps showing the previous result until it starts on the new
 /// message, and that may be for the same number. So a result only counts once
 /// this send was seen in progress. Recorded on an E3372 (firmware
-/// 22.200.05.00.00) on 2026-12-30: the old result is replaced within 0.2 s, and
-/// the message is then in progress for 3 s (one part, sent), 7.5 s (two parts,
-/// sent) or 33 s (no signal, failed). Polling every 500 ms does not miss that.
+/// 22.200.05.00.00) in December 2026: the old result is replaced within 0.3 s.
+/// The message is then in progress for 3 s or more if it is sent, and for 6 to
+/// 41 s if there is no signal, but one of those failures took less than 0.5 s.
+/// Hence the fast polling at first.
 async fn wait_for_result(
     modem_url: &str,
     mut session_id: String,
@@ -559,7 +564,12 @@ async fn wait_for_result(
                     }
                 }
             }
-            tokio::time::sleep(policy.poll_interval).await;
+            tokio::time::sleep(if seen_sending {
+                policy.poll_interval
+            } else {
+                policy.poll_interval.min(START_POLL_INTERVAL)
+            })
+            .await;
         }
     };
     tokio::time::timeout(policy.poll_timeout, poll).await.ok()
@@ -779,6 +789,7 @@ pub(crate) mod send_tests {
     };
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     pub(crate) const TO: &str = "+447700900123";
 
@@ -787,6 +798,8 @@ pub(crate) mod send_tests {
     /// - `sent`, `failed`: as the real modem does it. The previous status stays
     ///   for a moment, then the send is in progress, then the result is there.
     /// - `sent, unseen`, `failed, unseen`: the same, but never in progress.
+    /// - `brief failed`: in progress from 150 to 450 ms after the send, by the
+    ///   clock instead of by the number of status reads.
     /// - `stuck`: accepted, but the previous status never changes.
     /// - `pending`: in progress for ever.
     /// - `error`: accepted, but the status cannot be read.
@@ -802,6 +815,8 @@ pub(crate) mod send_tests {
         /// What the next status reads show: `sending`, `sent`, `failed`, `503`,
         /// a whole reply, or nothing. The last one stays.
         shown: VecDeque<&'static str>,
+        /// When a `brief failed` send started.
+        brief: Option<Instant>,
     }
 
     impl FakeState {
@@ -826,6 +841,10 @@ pub(crate) mod send_tests {
                 "sent, unseen" => vec!["sent"],
                 "failed, unseen" => vec!["failed"],
                 "stuck" => vec![],
+                "brief failed" => {
+                    self.brief = Some(Instant::now());
+                    vec![]
+                }
                 "pending" => vec!["sending"],
                 "error" => vec!["<error><code>125002</code><message></message></error>"],
                 other => panic!("unknown step {other}"),
@@ -834,7 +853,14 @@ pub(crate) mod send_tests {
         }
 
         fn status(&mut self) -> (StatusCode, String) {
-            let shown = self.shown[0];
+            let mut shown = self.shown[0];
+            if let Some(start) = self.brief {
+                match start.elapsed().as_millis() {
+                    0..150 => {}
+                    150..450 => shown = "sending",
+                    _ => shown = "failed",
+                }
+            }
             if self.shown.len() > 1 {
                 self.shown.pop_front();
             }
@@ -866,6 +892,7 @@ pub(crate) mod send_tests {
                 script: script.to_vec(),
                 sends: 0,
                 shown: shown.iter().copied().collect(),
+                brief: None,
             })));
             let app = Router::new()
                 .route(
@@ -936,6 +963,21 @@ pub(crate) mod send_tests {
         let (result, attempts) = run(&["failed"]).await;
         assert!(matches!(result, Err(Error::SendFailed { attempts: 3 })));
         assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn test_brief_send_is_not_missed() {
+        let (url, _) = FakeModem::start_after(&["failed"], &["brief failed"]).await;
+        let policy = SendPolicy {
+            poll_timeout: Duration::from_secs(3),
+            retry_delays: vec![],
+            ..SendPolicy::default()
+        };
+        let report = send_sms_confirmed(&url, TO, "hi", &policy).await;
+        assert!(matches!(
+            report.result,
+            Err(Error::SendFailed { attempts: 1 })
+        ));
     }
 
     #[tokio::test]
