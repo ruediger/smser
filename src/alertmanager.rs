@@ -40,25 +40,38 @@ pub fn format_alert_message(webhook: &AlertManagerWebhook) -> String {
     // Let's try to be concise.
 
     let status = webhook.status.to_uppercase();
-    let alert_name = webhook
-        .common_labels
-        .get("alertname")
-        .map(|s| s.as_str())
-        .unwrap_or("Unknown Alert");
-    let severity = webhook
-        .common_labels
-        .get("severity")
-        .map(|s| s.as_str())
-        .unwrap_or("unknown");
-    let summary = webhook
-        .common_annotations
-        .get("summary")
-        .or_else(|| webhook.common_annotations.get("description"))
-        .or_else(|| webhook.common_annotations.get("message"))
-        .map(|s| s.as_str())
-        .unwrap_or("No summary");
 
-    format!("{}: {} ({}) - {}", status, alert_name, severity, summary)
+    // Common fields are missing when the alerts in a group differ, for example
+    // when each summary names its host. Take them from one alert then. A firing
+    // group can also hold resolved alerts; those do not count.
+    let mut alerts = webhook.alerts.iter().filter(|a| a.status == webhook.status);
+    let first = alerts.next();
+    let label = |name: &str| {
+        webhook
+            .common_labels
+            .get(name)
+            .or_else(|| first?.labels.get(name))
+    };
+    let summary = |annotations: &HashMap<String, String>| {
+        ["summary", "description", "message"]
+            .iter()
+            .find_map(|name| annotations.get(*name).cloned())
+    };
+
+    let alert_name = label("alertname").map_or("Unknown Alert", |s| s.as_str());
+    let severity = label("severity").map_or("unknown", |s| s.as_str());
+    let summary = summary(&webhook.common_annotations)
+        .or_else(|| summary(&first?.annotations))
+        .unwrap_or_else(|| "No summary".to_string());
+    let more = match alerts.count() {
+        0 => String::new(),
+        n => format!(" (+{} more)", n),
+    };
+
+    format!(
+        "{}: {} ({}) - {}{}",
+        status, alert_name, severity, summary, more
+    )
 }
 
 #[cfg(test)]
@@ -87,5 +100,35 @@ mod tests {
         let webhook: AlertManagerWebhook = serde_json::from_str(json).unwrap();
         let msg = format_alert_message(&webhook);
         assert_eq!(msg, "FIRING: TestAlert (critical) - Something is broken");
+    }
+
+    #[test]
+    fn test_format_group_with_differing_summaries() {
+        let alert = |status: &str, host: &str| {
+            serde_json::json!({
+                "status": status,
+                "labels": {"alertname": "InstanceDown", "severity": "critical"},
+                "annotations": {"summary": format!("{host} is down")},
+                "startsAt": "", "endsAt": "", "generatorURL": "", "fingerprint": ""
+            })
+        };
+        let group = |alerts: Vec<serde_json::Value>| {
+            let webhook = serde_json::json!({
+                "version": "4", "groupKey": "", "status": "firing", "receiver": "sms",
+                "groupLabels": {}, "externalURL": "", "commonAnnotations": {},
+                "commonLabels": {"alertname": "InstanceDown"},
+                "alerts": alerts
+            });
+            format_alert_message(&serde_json::from_value(webhook).unwrap())
+        };
+        assert_eq!(
+            group(vec![
+                alert("resolved", "a"),
+                alert("firing", "b"),
+                alert("firing", "c")
+            ]),
+            "FIRING: InstanceDown (critical) - b is down (+1 more)"
+        );
+        assert_eq!(group(vec![]), "FIRING: InstanceDown (unknown) - No summary");
     }
 }

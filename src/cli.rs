@@ -9,14 +9,27 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json;
 #[cfg(feature = "server")]
 use std::net::SocketAddr;
+use std::process::ExitCode;
 #[cfg(feature = "server")]
 use tokio::net::TcpListener;
 #[cfg(feature = "server")]
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+/// The command failed for certain. For `send`: the SMS did not go out.
+const EXIT_FAILURE: u8 = 1;
+/// Invalid flags or configuration. Clap uses the same code.
+#[cfg(feature = "server")]
+const EXIT_CONFIG: u8 = 2;
+/// The SMS may or may not have gone out.
+const EXIT_UNCONFIRMED: u8 = 3;
+
 /// Simple program to send SMS via a Huawei E3372 modem
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
+#[command(
+    after_help = "Exit codes: 0 success, 1 failure, 2 invalid configuration, \
+3 unconfirmed: the SMS may have been sent, so never retry automatically."
+)]
 pub struct Args {
     /// The URL of the modem (e.g., "http://192.168.8.1")
     ///
@@ -132,18 +145,19 @@ pub enum SmsCommand {
         client_limits: Vec<ClientLimit>,
 
         /// Path to TLS certificate file
-        #[arg(long)]
+        #[arg(long, requires = "tls_key")]
         tls_cert: Option<std::path::PathBuf>,
 
         /// Path to TLS key file
-        #[arg(long)]
+        #[arg(long, requires = "tls_cert")]
         tls_key: Option<std::path::PathBuf>,
 
-        /// Port for HTTP to HTTPS redirect (only used when TLS is enabled)
-        #[arg(long)]
+        /// Port for HTTP to HTTPS redirect. Needs TLS, and --redirect-host to
+        /// avoid open redirects.
+        #[arg(long, requires_all = ["tls_cert", "redirect_host"])]
         http_redirect_port: Option<u16>,
 
-        /// Hostname to use for HTTPS redirects (defaults to request Host header)
+        /// Hostname to use for HTTPS redirects
         #[arg(long)]
         redirect_host: Option<String>,
 
@@ -161,7 +175,7 @@ pub enum SmsCommand {
         /// the international form. Required to enable balance tracking:
         /// filtering by sender is what stops a stale message from a former
         /// provider being read as a zero balance.
-        #[arg(long)]
+        #[arg(long, requires = "balance_pattern")]
         balance_from: Option<String>,
 
         /// Regex with one capture group holding the numeric balance, e.g.
@@ -170,7 +184,7 @@ pub enum SmsCommand {
         /// Anchor it on the currency rather than the word "balance" -- in
         /// "balance (last usage - 28-09-2026) was £10.00" the first number
         /// after "balance" is the day of the month.
-        #[arg(long)]
+        #[arg(long, requires = "balance_from")]
         balance_pattern: Option<String>,
 
         /// Value of the `provider` metric label.
@@ -184,16 +198,18 @@ pub enum SmsCommand {
         /// Send a balance request to this number on a schedule. Omit for
         /// passive operation: parse whatever arrives and never send, which
         /// costs nothing. Note this is the number you text, which is often not
-        /// the number the reply comes from.
-        #[arg(long)]
+        /// the number the reply comes from. Needs --balance-from,
+        /// --balance-pattern and SMS polling, or the reply is never read.
+        #[arg(long, requires_all = ["balance_from", "balance_pattern"])]
         balance_request_to: Option<String>,
 
         /// Body of the scheduled request.
         #[arg(long, default_value = "BALANCE")]
         balance_request_text: String,
 
-        /// Days between scheduled requests.
-        #[arg(long, default_value_t = 7)]
+        /// Days between scheduled requests. At least 1: these requests are exempt
+        /// from the rate limits.
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(1..))]
         balance_interval_days: u64,
     },
 }
@@ -304,7 +320,7 @@ fn collect_flags(matches: &clap::ArgMatches, log_sensitive: bool) -> Vec<crate::
 #[derive(Debug, PartialEq)]
 enum RemoteSend {
     Sent,
-    /// Accepted, but the server did not say it was sent. Holds its message.
+    /// It may or may not have been sent. Holds the reason.
     Unconfirmed(String),
 }
 
@@ -317,12 +333,14 @@ async fn send_remote(
     url: &str,
     payload: &serde_json::Value,
 ) -> Result<RemoteSend, String> {
-    let res = client
-        .post(url)
-        .json(payload)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to connect to remote server: {}", e))?;
+    let res = match client.post(url).json(payload).send().await {
+        Ok(res) => res,
+        Err(e) if e.is_connect() || e.is_builder() => {
+            return Err(format!("Failed to connect to remote server: {}", e));
+        }
+        // The server may have the request.
+        Err(e) => return Ok(RemoteSend::Unconfirmed(e.to_string())),
+    };
     let status = res.status();
     let body = res.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -339,7 +357,38 @@ async fn send_remote(
     Ok(RemoteSend::Unconfirmed(detail))
 }
 
-pub async fn run() {
+#[derive(serde::Deserialize)]
+struct RemoteMessages {
+    messages: Vec<SmsMessage>,
+}
+
+/// Reads messages through a remote `smser serve`.
+async fn receive_remote(url: &str, params: &[(&str, String)]) -> Result<Vec<SmsMessage>, String> {
+    let res = reqwest::Client::new()
+        .get(url)
+        .query(params)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to connect to remote server: {}", e))?;
+    let status = res.status();
+    if !status.is_success() {
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!(
+            "Error receiving SMS via remote server: {} - {}",
+            status, body
+        ));
+    }
+    let body = res
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read the reply of the remote server: {}", e))?;
+    let reply: RemoteMessages = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid response from remote server: {}", e))?;
+    Ok(reply.messages)
+}
+
+/// Runs the command line and returns the exit code, see `--help`.
+pub async fn run() -> ExitCode {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
@@ -364,7 +413,7 @@ pub async fn run() {
 
                 if dry_run {
                     println!("DRY RUN: Not sending message.");
-                    return;
+                    return ExitCode::SUCCESS;
                 }
                 let http_client = reqwest::Client::new();
                 let url = format!("{}/send-sms", remote_url.trim_end_matches('/'));
@@ -376,18 +425,24 @@ pub async fn run() {
 
                 match send_remote(&http_client, &url, &payload).await {
                     Ok(RemoteSend::Sent) => println!("SMS sent successfully via remote server!"),
-                    Ok(RemoteSend::Unconfirmed(detail)) => eprintln!(
-                        "The remote server did not confirm that the SMS was sent: {}",
-                        detail
-                    ),
-                    Err(e) => eprintln!("{}", e),
+                    Ok(RemoteSend::Unconfirmed(detail)) => {
+                        eprintln!(
+                            "The remote server did not confirm that the SMS was sent: {}",
+                            detail
+                        );
+                        return EXIT_UNCONFIRMED.into();
+                    }
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        return EXIT_FAILURE.into();
+                    }
                 }
             } else {
                 #[cfg(feature = "modem")]
                 {
                     if dry_run {
                         println!("DRY RUN: Not sending message.");
-                        return;
+                        return ExitCode::SUCCESS;
                     }
                     let policy = modem::SendPolicy::default();
                     match modem::send_sms_confirmed(&args.modem_url, &to, &message, &policy)
@@ -395,10 +450,14 @@ pub async fn run() {
                         .result
                     {
                         Ok(modem::SendOutcome::Sent) => println!("SMS sent successfully!"),
-                        Ok(modem::SendOutcome::Unconfirmed) => eprintln!(
-                            "The modem accepted the SMS but did not report whether it was sent."
-                        ),
-                        Err(e) => eprintln!("Error sending SMS: {}", e),
+                        Ok(modem::SendOutcome::Unconfirmed) => {
+                            eprintln!("The modem did not confirm whether the SMS was sent.");
+                            return EXIT_UNCONFIRMED.into();
+                        }
+                        Err(e) => {
+                            eprintln!("Error sending SMS: {}", e);
+                            return EXIT_FAILURE.into();
+                        }
                     }
                 }
             }
@@ -423,7 +482,6 @@ pub async fn run() {
                 #[cfg(not(feature = "modem"))]
                 let remote_url = &args.remote_url;
 
-                let client = reqwest::Client::new();
                 let url = format!("{}/get-sms", remote_url.trim_end_matches('/'));
 
                 // Construct query parameters manually to match server's GetSmsRequest
@@ -439,33 +497,11 @@ pub async fn run() {
                 params.push(("box_type", (box_type.clone() as i32).to_string()));
                 params.push(("sort_by", (sort_by.clone() as i32).to_string()));
 
-                match client.get(&url).query(&params).send().await {
-                    Ok(res) => {
-                        if res.status().is_success() {
-                            let remote_res: serde_json::Value =
-                                res.json().await.unwrap_or_default();
-                            // The server returns {"status": "success", "messages": [...]}
-                            if let Some(msgs_val) = remote_res.get("messages") {
-                                let msgs: Vec<SmsMessage> =
-                                    serde_json::from_value(msgs_val.clone()).unwrap_or_default();
-                                msgs
-                            } else {
-                                eprintln!("Invalid response from remote server: {}", remote_res);
-                                return;
-                            }
-                        } else {
-                            let status = res.status();
-                            let body = res.text().await.unwrap_or_default();
-                            eprintln!(
-                                "Error receiving SMS via remote server: {} - {}",
-                                status, body
-                            );
-                            return;
-                        }
-                    }
+                match receive_remote(&url, &params).await {
+                    Ok(messages) => messages,
                     Err(e) => {
-                        eprintln!("Failed to connect to remote server: {}", e);
-                        return;
+                        eprintln!("{}", e);
+                        return EXIT_FAILURE.into();
                     }
                 }
             } else {
@@ -475,11 +511,12 @@ pub async fn run() {
                         Ok((s, t)) => (s, t),
                         Err(e) => {
                             eprintln!("Error getting session info: {}", e);
-                            return;
+                            return EXIT_FAILURE.into();
                         }
                     };
 
                     let params = modem::SmsListParams {
+                        page_index: 1,
                         box_type,
                         sort_type: sort_by,
                         read_count: count,
@@ -491,7 +528,7 @@ pub async fn run() {
                         Ok(response) => response.messages.message,
                         Err(e) => {
                             eprintln!("Error receiving SMS: {}", e);
-                            return;
+                            return EXIT_FAILURE.into();
                         }
                     }
                 }
@@ -502,7 +539,10 @@ pub async fn run() {
             if json {
                 match serde_json::to_string_pretty(&messages) {
                     Ok(json_output) => println!("{}", json_output),
-                    Err(e) => eprintln!("Error serializing to JSON: {}", e),
+                    Err(e) => {
+                        eprintln!("Error serializing to JSON: {}", e);
+                        return EXIT_FAILURE.into();
+                    }
                 }
             } else {
                 println!("Received {} SMS messages:", messages.len());
@@ -550,11 +590,11 @@ pub async fn run() {
                 .with(tracing_subscriber::fmt::layer())
                 .init();
 
-            if http_redirect_port.is_some() && redirect_host.is_none() {
+            if balance_request_to.is_some() && poll_interval == 0 {
                 eprintln!(
-                    "Error: --http-redirect-port requires --redirect-host to avoid open redirects."
+                    "Error: --balance-request-to needs SMS polling, but --poll-interval is 0."
                 );
-                return;
+                return EXIT_CONFIG.into();
             }
 
             // Call server start function here
@@ -570,9 +610,8 @@ pub async fn run() {
                 );
             }
 
-            // Balance tracking needs both a sender to trust and a pattern.
-            // Supplying one without the other is a configuration mistake worth
-            // refusing rather than silently ignoring.
+            // Balance tracking needs both a sender to trust and a pattern. Clap
+            // refuses one without the other.
             #[cfg(feature = "server")]
             let balance = match (balance_from, balance_pattern) {
                 (Some(from), Some(pat)) => match regex::Regex::new(&pat) {
@@ -592,20 +631,14 @@ pub async fn run() {
                             "Error: --balance-pattern must contain one capture group for the value, \
                              e.g. '£([0-9]+\\.[0-9]{{2}})'"
                         );
-                        return;
+                        return EXIT_CONFIG.into();
                     }
                     Err(e) => {
                         eprintln!("Error: --balance-pattern is not a valid regex: {}", e);
-                        return;
+                        return EXIT_CONFIG.into();
                     }
                 },
-                (None, None) => None,
-                _ => {
-                    eprintln!(
-                        "Error: --balance-from and --balance-pattern must be given together."
-                    );
-                    return;
-                }
+                _ => None,
             };
 
             let handle = setup_metrics();
@@ -636,15 +669,16 @@ pub async fn run() {
                 flags: collect_flags(&matches, log_sensitive),
             };
             if let Some(ref b) = config.balance {
+                let from = if log_sensitive { &b.from } else { "(hidden)" };
                 if b.is_active() {
                     println!(
                         "Balance tracking: {} every {} day(s), replies from {}",
                         b.request_text,
                         b.interval.as_secs() / 86_400,
-                        b.from
+                        from
                     );
                 } else {
-                    println!("Balance tracking: passive, parsing replies from {}", b.from);
+                    println!("Balance tracking: passive, parsing replies from {}", from);
                 }
             }
             if poll_interval > 0 {
@@ -655,6 +689,7 @@ pub async fn run() {
             crate::server::start_server(listener, rx, config).await;
         }
     }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -990,6 +1025,7 @@ mod tests {
     #[cfg(feature = "modem")]
     async fn test_get_sms_list_error() {
         let params = modem::SmsListParams {
+            page_index: 1,
             box_type: BoxType::LocalInbox,
             sort_type: SortType::Date,
             read_count: 20,
@@ -1008,6 +1044,39 @@ mod tests {
 
     #[test]
     #[cfg(feature = "server")]
+    fn test_serve_flag_combinations() {
+        let ok = |flags: &str| {
+            let argv = ["smser", "serve"].into_iter().chain(flags.split(' '));
+            Args::try_parse_from(argv.filter(|a| !a.is_empty())).is_ok()
+        };
+        for flags in [
+            "",
+            "--tls-cert c --tls-key k",
+            "--tls-cert c --tls-key k --http-redirect-port 80 --redirect-host h",
+            "--balance-from 1 --balance-pattern (.)",
+            "--balance-from 1 --balance-pattern (.) --balance-request-to 2",
+            "--balance-from 1 --balance-pattern (.) --balance-interval-days 1",
+        ] {
+            assert!(ok(flags), "{flags}");
+        }
+        for flags in [
+            "--tls-cert c",
+            "--tls-key k",
+            "--http-redirect-port 80",
+            "--http-redirect-port 80 --redirect-host h",
+            "--tls-cert c --tls-key k --http-redirect-port 80",
+            "--balance-from 1",
+            "--balance-pattern (.)",
+            "--balance-request-to 2",
+            "--balance-request-to 2 --balance-from 1",
+            "--balance-interval-days 0",
+        ] {
+            assert!(!ok(flags), "{flags}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "server")]
     fn test_collect_flags_sources_and_masking() {
         let argv = vec![
             "smser",
@@ -1016,6 +1085,8 @@ mod tests {
             "5",
             "--balance-from",
             "7950014111",
+            "--balance-pattern",
+            "£([0-9.]+)",
         ];
         #[cfg(feature = "alertmanager")]
         let argv = [argv, vec!["--alert-receiver", "ops:+441234"]].concat();

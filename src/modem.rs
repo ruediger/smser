@@ -27,6 +27,9 @@ pub enum Error {
     SessionError(String),
     /// No session could be opened, so nothing was handed to the modem.
     SessionUnavailable(Box<Error>),
+    /// The message was handed over but the reply was lost or unreadable, so the
+    /// modem may or may not have accepted it. Never retry this.
+    SubmissionUnknown(String),
     /// The modem accepted the message but reported, on every attempt, that it
     /// could not send it.
     SendFailed {
@@ -46,6 +49,9 @@ impl std::fmt::Display for Error {
             }
             Error::SessionError(msg) => write!(f, "Session error: {}", msg),
             Error::SessionUnavailable(e) => write!(f, "Failed to get session info: {}", e),
+            Error::SubmissionUnknown(msg) => {
+                write!(f, "Unknown whether the modem accepted the SMS: {}", msg)
+            }
             Error::SendFailed { attempts } => {
                 write!(
                     f,
@@ -118,6 +124,7 @@ pub struct SmsMessages {
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename = "response")]
 pub struct SmsListResponse {
+    /// Messages on this page, not in the whole box.
     #[serde(rename = "Count")]
     pub count: i32,
     #[serde(rename = "Messages")]
@@ -126,6 +133,8 @@ pub struct SmsListResponse {
 
 /// Parameters for fetching the SMS list.
 pub struct SmsListParams {
+    /// Starts at 1.
+    pub page_index: i32,
     pub box_type: BoxType,
     pub sort_type: SortType,
     pub read_count: u32,
@@ -146,8 +155,8 @@ pub async fn get_sms_list(
     let url = format!("{}/api/sms/sms-list", modem_url);
 
     let sms_list_request = SmsListRequest {
-        page_index: 1,
-        read_count: params.read_count, // Fetching up to 20 messages for now
+        page_index: params.page_index,
+        read_count: params.read_count,
         box_type: params.box_type,
         sort_type: params.sort_type,
         ascending: if params.ascending { 1 } else { 0 },
@@ -168,7 +177,7 @@ pub async fn get_sms_list(
         .send()
         .await?;
 
-    let response_text = response.text().await?;
+    let response_text = from_modem_encoding(&response.bytes().await?);
 
     match from_str::<SmsListResponse>(&response_text) {
         Ok(sms_list_response) => Ok(sms_list_response),
@@ -179,13 +188,60 @@ pub async fn get_sms_list(
                     code: err.code,
                     message: err.message,
                 }),
+                // The reply holds messages, so it must not end up in the error.
                 Err(_) => Err(Error::Other(format!(
-                    "Failed to get SMS list: {} Error: {}",
-                    response_text, e
+                    "Failed to get SMS list: unexpected reply of {} bytes: {}",
+                    response_text.len(),
+                    e
                 ))),
             }
         }
     }
+}
+
+/// Encodes text the way the modem wants it: UTF-8, but with characters beyond
+/// U+FFFF, such as most emoji, as two surrogates of three bytes each (CESU-8).
+///
+/// Tested on an E3372 (firmware 22.200.05.00.00) in December 2026: it cuts such
+/// a character in proper UTF-8 down to 16 bits, so U+1F600 becomes U+F600. It
+/// rejects surrogates written as XML character references.
+fn to_modem_encoding(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        let mut buffer = [0; 4];
+        if c.len_utf8() < 4 {
+            bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+            continue;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            bytes.extend([
+                0xE0 | (*unit >> 12) as u8,
+                0x80 | (*unit >> 6 & 0x3F) as u8,
+                0x80 | (*unit & 0x3F) as u8,
+            ]);
+        }
+    }
+    bytes
+}
+
+/// The reverse of [`to_modem_encoding`]. Proper UTF-8 is left as it is.
+fn from_modem_encoding(bytes: &[u8]) -> String {
+    let mut utf8 = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&first, tail)) = rest.split_first() {
+        if let [0xED, a @ 0xA0..=0xAF, b, 0xED, c @ 0xB0..=0xBF, d, ..] = *rest {
+            let unit =
+                |high: u8, low: u8| 0xD000 | u16::from(high & 0x3F) << 6 | u16::from(low & 0x3F);
+            if let Some(Ok(c)) = char::decode_utf16([unit(a, b), unit(c, d)]).next() {
+                utf8.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                rest = &rest[6..];
+                continue;
+            }
+        }
+        utf8.push(first);
+        rest = tail;
+    }
+    String::from_utf8_lossy(&utf8).into_owned()
 }
 
 /// Represents a phone number in the SMS request XML
@@ -244,9 +300,10 @@ pub async fn get_session_info(modem_url: &str) -> Result<(String, String), Error
                     code: err.code,
                     message: err.message,
                 }),
+                // The reply may hold a session, so leave it out.
                 Err(_) => Err(Error::Other(format!(
-                    "Failed to get session info: {}",
-                    response_text
+                    "Failed to get session info: unexpected reply of {} bytes",
+                    response_text.len()
                 ))),
             }
         }
@@ -279,7 +336,9 @@ pub async fn send_sms(
         },
         sca: "".to_string(),
         content: message.to_string(),
-        length: message.len() as i32,
+        // UTF-16 units, as in the modem's own web page. An E3372 ignores it:
+        // even with 1 it sends the whole message.
+        length: message.encode_utf16().count() as i32,
         reserved: -1,
         date: -1,
     };
@@ -297,11 +356,21 @@ pub async fn send_sms(
             .header("X-Requested-With", "XMLHttpRequest")
             .header("__RequestVerificationToken", token)
             .header("Content-Type", "text/xml")
-            .body(xml_payload)
+            .body(to_modem_encoding(&xml_payload))
             .send()
-            .await?;
+            .await
+            .map_err(|e| {
+                if e.is_connect() || e.is_builder() {
+                    Error::ReqwestError(e)
+                } else {
+                    Error::SubmissionUnknown(e.to_string())
+                }
+            })?;
 
-        let response_text = response.text().await?;
+        let response_text = response
+            .text()
+            .await
+            .map_err(|e| Error::SubmissionUnknown(e.to_string()))?;
 
         if response_text.contains("<response>OK</response>") {
             Ok(())
@@ -312,9 +381,9 @@ pub async fn send_sms(
                     code: err.code,
                     message: err.message,
                 }),
-                Err(_) => Err(Error::Other(format!(
-                    "Failed to send SMS: {}",
-                    response_text
+                Err(_) => Err(Error::SubmissionUnknown(format!(
+                    "unexpected reply of {} bytes",
+                    response_text.len()
                 ))),
             }
         }
@@ -423,7 +492,8 @@ pub enum SendOutcome {
     /// The modem reported the message as sent. This means the network took it,
     /// not that the phone received it.
     Sent,
-    /// The modem accepted the message but no result could be read in time.
+    /// The message was handed to the modem but no result could be read in time.
+    /// It may not even be known whether the modem accepted it.
     Unconfirmed,
 }
 
@@ -484,7 +554,16 @@ async fn send_with_retries(
                 }
             };
             *attempts += 1;
-            match send_sms(modem_url, &session_id, &token, to, message, false).await {
+            let submitted = match send_sms(modem_url, &session_id, &token, to, message, false).await
+            {
+                // The send status can still settle what became of it.
+                Err(e @ Error::SubmissionUnknown(_)) => {
+                    warn!("{}", e);
+                    Ok(())
+                }
+                other => other,
+            };
+            match submitted {
                 Ok(()) if idle => wait_for_result(modem_url, session_id, to, policy).await,
                 Ok(()) => None,
                 // An earlier attempt is known to have failed, so report that
@@ -648,7 +727,7 @@ pub async fn get_modem_health(modem_url: &str) -> Result<ModemHealth, Error> {
 
     let pin_text = get("/api/pin/status").await?.text().await?;
     let pin: PinStatusResponse = from_str(&pin_text)
-        .map_err(|_| Error::Other(format!("Unexpected /api/pin/status response: {}", pin_text)))?;
+        .map_err(|_| Error::Other("Unexpected /api/pin/status response".to_string()))?;
 
     // Signal is secondary: a locked SIM has no signal, and reporting the SIM
     // state is more useful than failing the whole probe.
@@ -672,6 +751,28 @@ pub async fn get_modem_health(modem_url: &str) -> Result<ModemHealth, Error> {
 #[cfg(test)]
 mod health_tests {
     use super::*;
+
+    #[test]
+    fn test_modem_encoding() {
+        // The bytes an E3372 took and gave back for this emoji.
+        let emoji = b"\xED\xA0\xBD\xED\xB8\x80";
+        assert_eq!(to_modem_encoding("😀"), emoji);
+        assert_eq!(from_modem_encoding(emoji), "😀");
+
+        for text in [
+            "",
+            "plain",
+            "£5 café 한 \u{ffff}",
+            "a😀b👍🏽",
+            "\u{10000}\u{10ffff}",
+        ] {
+            assert_eq!(from_modem_encoding(&to_modem_encoding(text)), text);
+            assert_eq!(from_modem_encoding(text.as_bytes()), text);
+        }
+        // Half a pair cannot be decoded, but must not break the rest.
+        let half = from_modem_encoding(b"a\xED\xA0\xBDb");
+        assert!(half.starts_with('a') && half.ends_with('b'), "{half}");
+    }
 
     #[test]
     fn test_parse_pin_status() {
@@ -804,6 +905,8 @@ pub(crate) mod send_tests {
     /// - `pending`: in progress for ever.
     /// - `error`: accepted, but the status cannot be read.
     /// - `rejected`: the modem refuses the message.
+    /// - `lost`, `lost, sent`: the reply to the send is not the modem's. The
+    ///   message was dropped, or goes out as for `sent`.
     /// - `no session`: no session can be opened for this send.
     #[derive(Clone)]
     pub(crate) struct FakeModem(Arc<Mutex<FakeState>>);
@@ -841,6 +944,11 @@ pub(crate) mod send_tests {
                 "sent, unseen" => vec!["sent"],
                 "failed, unseen" => vec!["failed"],
                 "stuck" => vec![],
+                "lost" => return "SECRET",
+                "lost, sent" => {
+                    self.shown.extend(["sending", "sent"]);
+                    return "SECRET";
+                }
                 "brief failed" => {
                     self.brief = Some(Instant::now());
                     vec![]
@@ -989,6 +1097,7 @@ pub(crate) mod send_tests {
                 "pending",
                 "error",
                 "stuck",
+                "lost",
                 "sent, unseen",
                 "failed, unseen",
             ] {
@@ -997,6 +1106,69 @@ pub(crate) mod send_tests {
                 assert_eq!(result.unwrap(), SendOutcome::Unconfirmed, "{case}");
                 assert_eq!(attempts, 1, "{case}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lost_reply_is_settled_by_the_send_status() {
+        let (result, attempts) = run(&["lost, sent"]).await;
+        assert_eq!(result.unwrap(), SendOutcome::Sent);
+        assert_eq!(attempts, 1);
+    }
+
+    /// Answers every request with `reply`, or hangs up if there is none.
+    async fn raw_modem(reply: Option<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await;
+                if let Some(body) = reply {
+                    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+                    let len = body.len();
+                    let text = format!("{head}Content-Length: {len}\r\n\r\n{body}");
+                    let _ = socket.write_all(text.as_bytes()).await;
+                }
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_dropped_connection_is_not_a_definite_failure() {
+        let url = raw_modem(None).await;
+        let result = send_sms(&url, "s", "t", TO, "hi", false).await;
+        assert!(
+            matches!(result, Err(Error::SubmissionUnknown(_))),
+            "{result:?}"
+        );
+
+        // Never connected, so nothing was submitted.
+        let result = send_sms("http://127.0.0.1:1", "s", "t", TO, "hi", false).await;
+        assert!(matches!(result, Err(Error::ReqwestError(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_errors_do_not_quote_the_reply() {
+        let url = raw_modem(Some("<response><Content>SECRET</Content></response>")).await;
+        let params = SmsListParams {
+            page_index: 1,
+            box_type: BoxType::LocalInbox,
+            sort_type: SortType::Date,
+            read_count: 20,
+            ascending: false,
+            unread_preferred: true,
+        };
+        for error in [
+            get_session_info(&url).await.unwrap_err(),
+            get_sms_list(&url, "s", "t", params).await.unwrap_err(),
+            send_sms(&url, "s", "t", TO, "hi", false).await.unwrap_err(),
+        ] {
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains("SECRET"), "{text}");
         }
     }
 

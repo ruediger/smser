@@ -17,6 +17,7 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "alertmanager")]
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -144,6 +145,8 @@ pub async fn start_server(
     let tls_enabled = config.tls_cert.is_some() && config.tls_key.is_some();
     let modem_health: Arc<RwLock<Option<modem::ModemHealth>>> = Arc::new(RwLock::new(None));
     let balance_state: Option<Arc<BalanceState>> = config.balance.clone().map(|c| {
+        // Export it from the start, so that increase() sees the first failure.
+        counter!("smser_balance_parse_failures_total").increment(0);
         Arc::new(BalanceState {
             config: c,
             observed: RwLock::new(None),
@@ -200,7 +203,7 @@ pub async fn start_server(
         let poll_balance = balance_state.clone();
         let mut poll_shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let mut last_seen_index: Option<i32> = None;
+            let mut seen: Option<SeenMessages> = None;
             let mut consecutive_errors: u32 = 0;
             let mut next_delay_secs = poll_interval_secs;
 
@@ -214,9 +217,8 @@ pub async fn start_server(
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(next_delay_secs)) => {
                         info!("Polling for new SMS messages...");
-                        match poll_sms(&poll_modem_url, log_sensitive, last_seen_index, poll_balance.as_ref()).await {
-                            Ok((count, new_last_seen, logged)) => {
-                                last_seen_index = new_last_seen;
+                        match poll_sms(&poll_modem_url, log_sensitive, &mut seen, poll_balance.as_ref()).await {
+                            Ok((count, logged)) => {
                                 consecutive_errors = 0;
                                 next_delay_secs = poll_interval_secs;
                                 if logged > 0 {
@@ -256,10 +258,12 @@ pub async fn start_server(
         {
             let bal_modem_url = config.modem_url.clone();
             let bal_policy = send_policy.clone();
+            let log_sensitive = config.log_sensitive;
             let mut bal_shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let cfg = &state.config;
                 let to = cfg.request_to.clone().expect("is_active checked above");
+                let shown_to = mask_sensitive(&to, log_sensitive);
                 // Small initial delay so a restart loop cannot send repeatedly.
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 loop {
@@ -268,12 +272,15 @@ pub async fn start_server(
                         Ok(outcome) => {
                             match outcome {
                                 SendOutcome::Sent => {
-                                    info!("Balance request sent to {} for {}", to, cfg.provider)
+                                    info!(
+                                        "Balance request sent to {} for {}",
+                                        shown_to, cfg.provider
+                                    )
                                 }
                                 SendOutcome::Unconfirmed => warn!(
-                                    "Balance request to {} for {} accepted by the modem, \
+                                    "Balance request to {} for {} handed to the modem, \
                                      but not confirmed as sent",
-                                    to, cfg.provider
+                                    shown_to, cfg.provider
                                 ),
                             }
                             // It may have gone out, so count it either way.
@@ -439,7 +446,7 @@ fn format_age(ts: f64) -> String {
     format_uptime(std::time::Duration::from_secs_f64(age)) + " ago"
 }
 
-/// Hide a phone number on the web pages unless `--log-sensitive` is on,
+/// Hide a phone number on the web pages and in logs unless `--log-sensitive` is on,
 /// matching what `/flags` does for the same values.
 fn mask_sensitive(s: &str, log_sensitive: bool) -> &str {
     if log_sensitive { s } else { "(hidden)" }
@@ -580,37 +587,45 @@ async fn handler(State(state): State<AppState>) -> Html<String> {
             label.textContent = `Last refresh: ${{now.toISOString()}}`;
         }}
 
+        // Messages come from outside: only ever insert them as text.
+        function element(tag, className, content) {{
+            const el = document.createElement(tag);
+            el.className = className;
+            if (Array.isArray(content)) el.append(...content);
+            else el.textContent = content;
+            return el;
+        }}
+
         async function fetchMessages() {{
+            const list = document.getElementById('messagesList');
             try {{
                 const response = await fetch('/get-sms?count=10');
+                if (!response.ok) throw new Error(await response.text());
                 const data = await response.json();
-                const list = document.getElementById('messagesList');
 
                 if (data.status === 'success' && data.messages) {{
                     setLastRefreshLabel();
                     if (data.messages.length === 0) {{
-                        list.innerHTML = '<div class="text-center p-4">No messages found.</div>';
+                        list.replaceChildren(element('div', 'text-center p-4', 'No messages found.'));
                         return;
                     }}
 
-                    list.innerHTML = data.messages.map(msg => `
-                        <div class="card msg-card border-0 border-bottom">
-                            <div class="card-body px-0">
-                                <div class="d-flex justify-content-between align-items-start">
-                                    <h6 class="mb-1">${{msg.Phone}}</h6>
-                                    <span class="date">${{msg.Date}}</span>
-                                </div>
-                                <p class="card-text mb-0">${{msg.Content}}</p>
-                            </div>
-                        </div>
-                    `).join('');
+                    list.replaceChildren(...data.messages.map(msg =>
+                        element('div', 'card msg-card border-0 border-bottom', [
+                            element('div', 'card-body px-0', [
+                                element('div', 'd-flex justify-content-between align-items-start', [
+                                    element('h6', 'mb-1', msg.Phone),
+                                    element('span', 'date', msg.Date),
+                                ]),
+                                element('p', 'card-text mb-0', msg.Content),
+                            ]),
+                        ])));
                 }} else {{
-                    setLastRefreshLabel();
-                    list.innerHTML = `<div class="alert alert-danger">Error: ${{data.message || 'Failed to load'}}</div>`;
+                    throw new Error(data.message || 'Failed to load');
                 }}
             }} catch (e) {{
                 setLastRefreshLabel();
-                document.getElementById('messagesList').innerHTML = `<div class="alert alert-danger">Error connecting to server.</div>`;
+                list.replaceChildren(element('div', 'alert alert-danger', `Error: ${{e.message}}`));
             }}
         }}
 
@@ -662,11 +677,32 @@ async fn handler(State(state): State<AppState>) -> Html<String> {
     Html(html.to_string())
 }
 
+/// The calling code of an international number, such as `+44`. National numbers
+/// do not say which country they belong to, so they are `unknown`.
 fn extract_country_code(phone: &str) -> String {
-    if phone.starts_with('+') {
-        phone.chars().take(4).collect()
-    } else {
-        "unknown".to_string()
+    let phone: String = phone
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
+    let Some(number) = phone.strip_prefix('+').or_else(|| phone.strip_prefix("00")) else {
+        return "unknown".to_string();
+    };
+    // Calling codes are prefix-free. All that are not listed have three digits.
+    let length = match number.as_bytes() {
+        [b'1' | b'7', ..] => 1,
+        [b'2', b'0' | b'7', ..]
+        | [b'3', b'0'..=b'4' | b'6' | b'9', ..]
+        | [b'4', b'0' | b'1' | b'3'..=b'9', ..]
+        | [b'5', b'1'..=b'8', ..]
+        | [b'6', b'0'..=b'6', ..]
+        | [b'8', b'1' | b'2' | b'4' | b'6', ..]
+        | [b'9', b'0'..=b'5' | b'8', ..] => 2,
+        [b'2'..=b'9', ..] => 3,
+        _ => return "unknown".to_string(),
+    };
+    match number.get(..length) {
+        Some(code) => format!("+{}", code),
+        None => "unknown".to_string(),
     }
 }
 
@@ -704,6 +740,7 @@ fn modem_health_response(health: Option<&modem::ModemHealth>) -> (StatusCode, St
 
 async fn metrics_handler(State(state): State<AppState>) -> String {
     counter!("smser_http_requests_total", "endpoint" => "/metrics").increment(1);
+    state.rate_limiter.publish_usage();
     state.prometheus_handle.render()
 }
 
@@ -1026,16 +1063,16 @@ async fn send_and_count(
 fn unconfirmed_response() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "unconfirmed",
-        "message": "SMS accepted by the modem, which did not report whether it was sent"
+        "message": "The modem did not confirm whether the SMS was sent. Do not retry automatically"
     }))
 }
 
 /// Alertmanager retries 5xx but drops an alert on 4xx, so a message the modem
-/// could not send must be a server error.
+/// refused or could not send must be a server error. Most refusals are about
+/// the modem's state (busy, session expired), not about the request.
 fn send_error_status(e: &ModemError) -> StatusCode {
     match e {
-        ModemError::ModemError { .. } => StatusCode::BAD_REQUEST,
-        ModemError::SendFailed { .. } => StatusCode::BAD_GATEWAY,
+        ModemError::ModemError { .. } | ModemError::SendFailed { .. } => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -1056,6 +1093,14 @@ async fn send_sms_handler(
             "Received request to send SMS (client: {:?})",
             payload.client
         );
+    }
+
+    // Before the rate limit, so that a useless request costs no quota.
+    if payload.to.trim().is_empty() || payload.message.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "\"to\" and \"message\" must not be empty".to_string(),
+        ));
     }
 
     // Check rate limit
@@ -1266,6 +1311,7 @@ async fn get_sms_handler(
     };
 
     let sms_params = modem::SmsListParams {
+        page_index: 1,
         box_type: params.box_type,
         sort_type: params.sort_by,
         read_count: params.count,
@@ -1274,12 +1320,9 @@ async fn get_sms_handler(
     };
 
     match modem::get_sms_list(&state.modem_url, &session_id, &token, sms_params).await {
-        Ok(response) => {
-            gauge!("smser_sms_stored").set(response.count as f64);
-            Ok(Json(
-                serde_json::json!({"status": "success", "messages": response.messages.message}),
-            ))
-        }
+        Ok(response) => Ok(Json(
+            serde_json::json!({"status": "success", "messages": response.messages.message}),
+        )),
         Err(e) => {
             error!("Error receiving SMS: {}", e);
             let status = match e {
@@ -1294,54 +1337,74 @@ async fn get_sms_handler(
     }
 }
 
+const POLL_PAGE_SIZE: u32 = 20;
+/// Enough for the 500 messages an E3372 can store.
+const POLL_MAX_PAGES: i32 = 25;
+
+/// Index and date of every message in the inbox at the last poll. The date is
+/// there because an index might be used again.
+type SeenMessages = HashSet<(i32, String)>;
+
+fn message_key(msg: &modem::SmsMessage) -> (i32, String) {
+    (msg.index, msg.date.clone())
+}
+
+/// Reads the whole inbox, page by page.
+async fn read_inbox(modem_url: &str) -> Result<Vec<modem::SmsMessage>, ModemError> {
+    let mut keys = SeenMessages::new();
+    let mut messages = Vec::new();
+    for page_index in 1..=POLL_MAX_PAGES {
+        let (session_id, token) = modem::get_session_info(modem_url).await?;
+        let params = modem::SmsListParams {
+            page_index,
+            box_type: BoxType::LocalInbox,
+            sort_type: SortType::Date,
+            read_count: POLL_PAGE_SIZE,
+            ascending: false,
+            unread_preferred: true,
+        };
+        let page = modem::get_sms_list(modem_url, &session_id, &token, params).await?;
+        let page = page.messages.message;
+        let is_last = page.len() < POLL_PAGE_SIZE as usize;
+        // A message that arrives in between moves others to the next page.
+        messages.extend(page.into_iter().filter(|m| keys.insert(message_key(m))));
+        if is_last {
+            break;
+        }
+    }
+    Ok(messages)
+}
+
 /// Poll the modem for SMS messages and log them.
-/// Returns (total count, last seen message index, new messages logged).
+///
+/// `seen` is `None` on the first poll. Returns the number of messages in the
+/// inbox and how many new ones were logged.
 async fn poll_sms(
     modem_url: &str,
     log_sensitive: bool,
-    last_seen_index: Option<i32>,
+    seen: &mut Option<SeenMessages>,
     balance: Option<&Arc<BalanceState>>,
-) -> Result<(i32, Option<i32>, usize), ModemError> {
-    let (session_id, token) = modem::get_session_info(modem_url).await?;
+) -> Result<(usize, usize), ModemError> {
+    let messages = read_inbox(modem_url).await?;
+    gauge!("smser_sms_stored").set(messages.len() as f64);
 
-    let params = modem::SmsListParams {
-        box_type: BoxType::LocalInbox,
-        sort_type: SortType::Date,
-        read_count: 20,
-        ascending: false,
-        unread_preferred: true,
+    let is_new = |msg: &modem::SmsMessage| {
+        seen.as_ref()
+            .is_none_or(|seen| !seen.contains(&message_key(msg)))
     };
 
-    let response = modem::get_sms_list(modem_url, &session_id, &token, params).await?;
-
-    // Update the stored SMS gauge
-    gauge!("smser_sms_stored").set(response.count as f64);
-
-    let base_last_seen = last_seen_index;
-    let mut new_last_seen = last_seen_index;
     let mut logged_count = 0usize;
-
-    // Log unread messages, de-duped by message index
-    for msg in &response.messages.message {
-        if msg.smstat == modem::SmsStat::Unread {
-            let is_new = match base_last_seen {
-                Some(last) => msg.index > last,
-                None => true,
-            };
-            if is_new {
-                logged_count += 1;
-                if log_sensitive {
-                    info!(
-                        "New SMS from {}: {}",
-                        msg.phone,
-                        msg.content.chars().take(50).collect::<String>()
-                    );
-                } else {
-                    info!("New unread SMS received");
-                }
-            }
-            if new_last_seen.is_none_or(|last| msg.index > last) {
-                new_last_seen = Some(msg.index);
+    for msg in &messages {
+        if msg.smstat == modem::SmsStat::Unread && is_new(msg) {
+            logged_count += 1;
+            if log_sensitive {
+                info!(
+                    "New SMS from {}: {}",
+                    msg.phone,
+                    msg.content.chars().take(50).collect::<String>()
+                );
+            } else {
+                info!("New unread SMS received");
             }
         }
     }
@@ -1351,47 +1414,43 @@ async fn poll_sms(
     // instead of waiting for the next provider reply -- which may be a week.
     if let Some(state) = balance {
         let cfg = &state.config;
-        match crate::balance::latest_balance(cfg, &response.messages.message) {
-            Some(parsed) => {
-                // Act only on a reply we have not seen before. The inbox is
-                // re-parsed every poll, so comparing message dates is what
-                // separates "the provider answered again" from "the same
-                // message is still sitting there".
-                let is_new = state
-                    .observed
-                    .read()
-                    .await
-                    .as_ref()
-                    .is_none_or(|(prev, _)| prev.message_date != parsed.message_date);
+        let mut observed = state.observed.write().await;
 
-                if is_new {
-                    crate::balance::record_balance(cfg, &parsed);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0);
-                    *state.observed.write().await = Some((parsed, now));
-                }
-            }
-            None => {
-                // Only a failure if the sender wrote to us at all; otherwise
-                // there is simply nothing to parse yet.
-                if let Some(m) = response
-                    .messages
-                    .message
-                    .iter()
-                    .find(|m| m.phone.contains(&cfg.from))
-                {
-                    state
-                        .parse_failures
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    crate::balance::record_parse_failure(cfg, &m.content);
-                }
-            }
+        // Act only on a newer reply. The inbox is re-parsed every poll, so
+        // comparing message dates is what separates "the provider answered
+        // again" from "the same message is still sitting there". An older one
+        // turns up when the newest is deleted, and must not replace it.
+        if let Some(parsed) = crate::balance::latest_balance(cfg, &messages)
+            && observed
+                .as_ref()
+                .is_none_or(|(prev, _)| parsed.message_date > prev.message_date)
+        {
+            crate::balance::record_balance(cfg, &parsed);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            *observed = Some((parsed, now));
+        }
+
+        // Count each malformed reply once, when it first shows up. After a
+        // restart everything is new, so leave out those that a valid reply has
+        // since superseded.
+        let superseded = match &*observed {
+            Some((balance, _)) if seen.is_none() => Some(balance.message_date.as_str()),
+            _ => None,
+        };
+        let new_messages = messages.iter().filter(|m| is_new(m));
+        for m in crate::balance::malformed_replies(cfg, new_messages, superseded) {
+            state
+                .parse_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::balance::record_parse_failure(cfg, &m.content, log_sensitive);
         }
     }
 
-    Ok((response.count, new_last_seen, logged_count))
+    *seen = Some(messages.iter().map(message_key).collect());
+    Ok((messages.len(), logged_count))
 }
 
 #[cfg(test)]
@@ -1436,6 +1495,132 @@ mod tests {
         assert!(value("smser_sms_failed_total") > failed);
         // Alertmanager only retries 5xx.
         assert_eq!(send_error_status(&err), StatusCode::BAD_GATEWAY);
+        for code in [100004, 113018, 125002, 125003] {
+            let message = String::new();
+            let err = ModemError::ModemError { code, message };
+            assert_eq!(send_error_status(&err), StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    type Inbox = Arc<std::sync::Mutex<Vec<(i32, String, String)>>>;
+
+    /// A modem with only an inbox: index, date and content, newest first.
+    async fn inbox_modem() -> (String, Inbox) {
+        async fn list(State(inbox): State<Inbox>, body: String) -> String {
+            let number = |tag: &str| -> usize {
+                let rest = body.split(&format!("<{tag}>")).nth(1).unwrap();
+                rest.split('<').next().unwrap().parse().unwrap()
+            };
+            let size = number("ReadCount");
+            let skip = (number("PageIndex") - 1) * size;
+            let inbox = inbox.lock().unwrap();
+            let page: Vec<String> = inbox
+                .iter()
+                .skip(skip)
+                .take(size)
+                .map(|(index, date, content)| {
+                    format!(
+                        "<Message><Smstat>0</Smstat><Index>{index}</Index>\
+                         <Phone>+447950014111</Phone><Content>{content}</Content>\
+                         <Date>{date}</Date><Sca></Sca><SaveType>4</SaveType>\
+                         <Priority>0</Priority><SmsType>1</SmsType></Message>"
+                    )
+                })
+                .collect();
+            format!(
+                "<response><Count>{}</Count><Messages>{}</Messages></response>",
+                page.len(),
+                page.concat()
+            )
+        }
+        let inbox = Inbox::default();
+        let session = "<response><SesInfo>SessionID=s</SesInfo><TokInfo>t</TokInfo></response>";
+        let app = Router::new()
+            .route(
+                "/api/webserver/SesTokInfo",
+                get(move || async move { session }),
+            )
+            .route("/api/sms/sms-list", post(list))
+            .with_state(inbox.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, inbox)
+    }
+
+    fn sms(index: i32, content: &str) -> (i32, String, String) {
+        let date = format!("2026-12-01 00:{:02}:{:02}", index / 60, index % 60);
+        (index, date, content.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_poll_reads_all_pages() {
+        let (url, inbox) = inbox_modem().await;
+        let mut seen = None;
+        for size in [0, 19, 20, 45] {
+            *inbox.lock().unwrap() = (0..size).rev().map(|i| sms(i, "hi")).collect();
+            let (count, _) = poll_sms(&url, false, &mut seen, None).await.unwrap();
+            assert_eq!(count, size as usize);
+        }
+        // Nothing new, then one with a lower index, as after a modem reset.
+        let (_, logged) = poll_sms(&url, false, &mut seen, None).await.unwrap();
+        assert_eq!(logged, 0);
+        let newest = (0, "2026-12-02 00:00:00".to_string(), "hi".to_string());
+        inbox.lock().unwrap().insert(0, newest);
+        let result = poll_sms(&url, false, &mut seen, None).await.unwrap();
+        assert_eq!(result, (46, 1));
+    }
+
+    #[tokio::test]
+    async fn test_poll_counts_each_malformed_balance_reply_once() {
+        let (url, inbox) = inbox_modem().await;
+        let state = || {
+            Arc::new(BalanceState {
+                config: crate::balance::BalanceConfig {
+                    from: "7950014111".to_string(),
+                    pattern: regex::Regex::new("£([0-9.]+)").unwrap(),
+                    provider: "test".to_string(),
+                    currency: "GBP".to_string(),
+                    request_to: None,
+                    request_text: String::new(),
+                    interval: Duration::from_secs(1),
+                },
+                observed: RwLock::new(None),
+                parse_failures: Default::default(),
+            })
+        };
+        // Polls twice, since the second poll must not change anything.
+        let poll = async |bal: &Arc<BalanceState>, seen: &mut Option<SeenMessages>| {
+            poll_sms(&url, false, seen, Some(bal)).await.unwrap();
+            poll_sms(&url, false, seen, Some(bal)).await.unwrap();
+            let observed = bal.observed.read().await;
+            let value = observed.as_ref().map(|(b, _)| b.value);
+            let failures = bal
+                .parse_failures
+                .load(std::sync::atomic::Ordering::Relaxed);
+            (value, failures)
+        };
+        let set = |messages: &[(i32, &str)]| {
+            *inbox.lock().unwrap() = messages.iter().map(|(i, text)| sms(*i, text)).collect();
+        };
+
+        let (bal, mut seen) = (state(), None);
+        set(&[(1, "bad")]);
+        assert_eq!(poll(&bal, &mut seen).await, (None, 1));
+        set(&[(2, "£5"), (1, "bad")]);
+        assert_eq!(poll(&bal, &mut seen).await, (Some(5.0), 1));
+        // Not hidden by the older valid reply, which stays the balance.
+        set(&[(3, "bad"), (2, "£5"), (1, "bad")]);
+        assert_eq!(poll(&bal, &mut seen).await, (Some(5.0), 2));
+        set(&[(4, "£4"), (3, "bad"), (2, "£5"), (1, "bad")]);
+        assert_eq!(poll(&bal, &mut seen).await, (Some(4.0), 2));
+        // The newest was deleted: keep its value.
+        set(&[(2, "£5")]);
+        assert_eq!(poll(&bal, &mut seen).await, (Some(4.0), 2));
+
+        // After a restart, only what is newer than the balance counts.
+        set(&[(5, "bad"), (4, "£4"), (3, "bad")]);
+        assert_eq!(poll(&state(), &mut None).await, (Some(4.0), 1));
     }
 
     #[test]
@@ -1592,6 +1777,27 @@ mod tests {
     use std::time::Duration; // For StatusCode in tests
 
     #[test]
+    fn test_extract_country_code() {
+        for (phone, code) in [
+            ("+12025550123", "+1"),
+            ("+447700900123", "+44"),
+            (" +44 7700 900123", "+44"),
+            ("00447700900123", "+44"),
+            ("+4915112345678", "+49"),
+            ("+358401234567", "+358"),
+            ("+353851234567", "+353"),
+            ("07700900123", "unknown"),
+            ("38885", "unknown"),
+            ("+", "unknown"),
+            ("+35", "unknown"),
+            ("+0123", "unknown"),
+            ("", "unknown"),
+        ] {
+            assert_eq!(extract_country_code(phone), code, "{phone:?}");
+        }
+    }
+
+    #[test]
     fn test_html_escape() {
         let input = r#"<div class="x">Tom & Jerry's</div>"#;
         let escaped = html_escape(input);
@@ -1648,6 +1854,19 @@ mod tests {
         assert!(response.status().is_success());
         let body = response.text().await.expect("Failed to get response body");
         assert!(body.contains("smser Gateway"));
+        // Messages come from outside, so the page must insert them as text.
+        assert!(!body.contains("innerHTML"));
+
+        // Rejected before it reaches the modem or uses quota.
+        for (to, message) in [(" ", "hi"), ("+447700900123", " ")] {
+            let response = client
+                .post(format!("http://127.0.0.1:{}/send-sms", port))
+                .json(&serde_json::json!({"to": to, "message": message}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
         tx.send(()).unwrap(); // New, send shutdown signal
         server_handle.await.unwrap(); // Wait for server to shut down cleanly. // New
     }
