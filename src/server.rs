@@ -2,7 +2,7 @@
 use crate::alertmanager::{self, AlertManagerWebhook};
 use crate::buildinfo;
 use crate::metrics::RateLimiter;
-use crate::modem::{self, BoxType, Error as ModemError, SortType}; // Import modem module and alias Error
+use crate::modem::{self, BoxType, Error as ModemError, SendOutcome, SendPolicy, SortType}; // Import modem module and alias Error
 #[cfg(feature = "alertmanager")]
 use axum::extract::Path;
 use axum::http::StatusCode; // For HTTP status codes
@@ -83,6 +83,7 @@ pub struct Flag {
 #[derive(Clone)]
 struct AppState {
     modem_url: String,
+    send_policy: SendPolicy,
     rate_limiter: RateLimiter,
     prometheus_handle: PrometheusHandle,
     #[cfg(feature = "alertmanager")]
@@ -149,8 +150,10 @@ pub async fn start_server(
             parse_failures: std::sync::atomic::AtomicU64::new(0),
         })
     });
+    let send_policy = SendPolicy::default();
     let app_state = AppState {
         modem_url: config.modem_url.clone(),
+        send_policy: send_policy.clone(),
         rate_limiter: config.rate_limiter,
         prometheus_handle: config.prometheus_handle,
         #[cfg(feature = "alertmanager")]
@@ -252,6 +255,7 @@ pub async fn start_server(
     if let Some(state) = balance_state.clone().filter(|s| s.config.is_active()) {
         {
             let bal_modem_url = config.modem_url.clone();
+            let bal_policy = send_policy.clone();
             let mut bal_shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let cfg = &state.config;
@@ -259,32 +263,23 @@ pub async fn start_server(
                 // Small initial delay so a restart loop cannot send repeatedly.
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 loop {
-                    match modem::get_session_info(&bal_modem_url).await {
-                        Ok((session_id, token)) => {
-                            match modem::send_sms(
-                                &bal_modem_url,
-                                &session_id,
-                                &token,
-                                &to,
-                                &cfg.request_text,
-                                false,
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    info!("Balance request sent to {} for {}", to, cfg.provider);
-                                    crate::balance::record_request_sent();
-                                    counter!("smser_sms_sent_total").increment(1);
-                                    let cc = extract_country_code(&to);
-                                    counter!("smser_sms_country_total", "country_code" => cc)
-                                        .increment(1);
+                    match send_and_count(&bal_modem_url, &to, &cfg.request_text, &bal_policy).await
+                    {
+                        Ok(outcome) => {
+                            match outcome {
+                                SendOutcome::Sent => {
+                                    info!("Balance request sent to {} for {}", to, cfg.provider)
                                 }
-                                Err(e) => {
-                                    warn!("Balance request failed to send: {}", e);
-                                }
+                                SendOutcome::Unconfirmed => warn!(
+                                    "Balance request to {} for {} accepted by the modem, \
+                                     but not confirmed as sent",
+                                    to, cfg.provider
+                                ),
                             }
+                            // It may have gone out, so count it either way.
+                            crate::balance::record_request_sent();
                         }
-                        Err(e) => warn!("Balance request could not reach the modem: {}", e),
+                        Err(e) => warn!("Balance request failed to send: {}", e),
                     }
 
                     tokio::select! {
@@ -1004,6 +999,47 @@ fn format_uptime(duration: std::time::Duration) -> String {
     }
 }
 
+/// Sends an SMS, waits for the modem's verdict, and updates the counters.
+///
+/// Every path that sends goes through here, so `smser_sms_failed_total` covers
+/// anything that did not go out, whatever the reason.
+async fn send_and_count(
+    modem_url: &str,
+    to: &str,
+    message: &str,
+    policy: &SendPolicy,
+) -> Result<SendOutcome, ModemError> {
+    let report = modem::send_sms_confirmed(modem_url, to, message, policy).await;
+    match &report.result {
+        Ok(SendOutcome::Sent) => {
+            counter!("smser_sms_sent_total").increment(1);
+            counter!("smser_sms_country_total", "country_code" => extract_country_code(to))
+                .increment(1);
+        }
+        Ok(SendOutcome::Unconfirmed) => counter!("smser_sms_unconfirmed_total").increment(1),
+        Err(_) => counter!("smser_sms_failed_total").increment(1),
+    }
+    counter!("smser_sms_retries_total").increment(u64::from(report.attempts.saturating_sub(1)));
+    report.result
+}
+
+fn unconfirmed_response() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "unconfirmed",
+        "message": "SMS accepted by the modem, which did not report whether it was sent"
+    }))
+}
+
+/// Alertmanager retries 5xx but drops an alert on 4xx, so a message the modem
+/// could not send must be a server error.
+fn send_error_status(e: &ModemError) -> StatusCode {
+    match e {
+        ModemError::ModemError { .. } => StatusCode::BAD_REQUEST,
+        ModemError::SendFailed { .. } => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 async fn send_sms_handler(
     State(state): State<AppState>,
     Json(payload): Json<SendSmsRequest>,
@@ -1034,28 +1070,16 @@ async fn send_sms_handler(
         ));
     }
 
-    let (session_id, token) = match modem::get_session_info(&state.modem_url).await {
-        Ok((s, t)) => (s, t),
-        Err(e) => {
-            error!("Error getting session info: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get session info: {}", e),
-            ));
-        }
-    };
-
-    match modem::send_sms(
+    match send_and_count(
         &state.modem_url,
-        &session_id,
-        &token,
         &payload.to,
         &payload.message,
-        false,
+        &state.send_policy,
     )
     .await
     {
-        Ok(_) => {
+        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
+        Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
                 info!(
                     "SMS sent successfully to {} (client: {})",
@@ -1068,22 +1092,13 @@ async fn send_sms_handler(
                     payload.client.as_deref().unwrap_or("none")
                 );
             }
-            counter!("smser_sms_sent_total").increment(1);
-            let country_code = extract_country_code(&payload.to);
-            counter!("smser_sms_country_total", "country_code" => country_code).increment(1);
             Ok(Json(
                 serde_json::json!({"status": "success", "message": "SMS sent successfully!"}),
             ))
         }
         Err(e) => {
             error!("Error sending SMS: {}", e);
-            let status = match e {
-                ModemError::ModemError {
-                    code: _,
-                    message: _,
-                } => StatusCode::BAD_REQUEST, // Or map specific modem codes
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
+            let status = send_error_status(&e);
             Err((status, format!("Failed to send SMS: {}", e)))
         }
     }
@@ -1123,40 +1138,21 @@ async fn alertmanager_handler(
         ));
     }
 
-    let (session_id, token) = match modem::get_session_info(&state.modem_url).await {
-        Ok((s, t)) => (s, t),
-        Err(e) => {
-            error!("Error getting session info for alert SMS: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get session info: {}", e),
-            ));
-        }
-    };
-
-    match modem::send_sms(&state.modem_url, &session_id, &token, to, &message, false).await {
-        Ok(_) => {
+    match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
+        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
+        Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
                 info!("Alert SMS sent successfully to {}: {:?}", to, message);
             } else {
                 info!("Alert SMS sent successfully");
             }
-            counter!("smser_sms_sent_total").increment(1);
-            let country_code = extract_country_code(to);
-            counter!("smser_sms_country_total", "country_code" => country_code).increment(1);
             Ok(Json(
                 serde_json::json!({"status": "success", "message": "Alert SMS sent successfully!"}),
             ))
         }
         Err(e) => {
             error!("Error sending alert SMS: {}", e);
-            let status = match e {
-                ModemError::ModemError {
-                    code: _,
-                    message: _,
-                } => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
+            let status = send_error_status(&e);
             Err((status, format!("Failed to send alert SMS: {}", e)))
         }
     }
@@ -1205,19 +1201,9 @@ async fn alertmanager_named_handler(
         ));
     }
 
-    let (session_id, token) = match modem::get_session_info(&state.modem_url).await {
-        Ok((s, t)) => (s, t),
-        Err(e) => {
-            error!("Error getting session info for alert SMS: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get session info: {}", e),
-            ));
-        }
-    };
-
-    match modem::send_sms(&state.modem_url, &session_id, &token, to, &message, false).await {
-        Ok(_) => {
+    match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
+        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
+        Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
                 info!(
                     "Alert SMS sent successfully to {} (receiver '{}'): {:?}",
@@ -1226,22 +1212,13 @@ async fn alertmanager_named_handler(
             } else {
                 info!("Alert SMS sent successfully (receiver '{}')", name);
             }
-            counter!("smser_sms_sent_total").increment(1);
-            let country_code = extract_country_code(to);
-            counter!("smser_sms_country_total", "country_code" => country_code).increment(1);
             Ok(Json(
                 serde_json::json!({"status": "success", "message": "Alert SMS sent successfully!"}),
             ))
         }
         Err(e) => {
             error!("Error sending alert SMS (receiver '{}'): {}", name, e);
-            let status = match e {
-                ModemError::ModemError {
-                    code: _,
-                    message: _,
-                } => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
+            let status = send_error_status(&e);
             Err((status, format!("Failed to send alert SMS: {}", e)))
         }
     }
@@ -1419,6 +1396,48 @@ async fn poll_sms(
 
 #[cfg(test)]
 mod tests {
+    use crate::modem::send_tests::{FakeModem, TO, fast_policy};
+
+    #[tokio::test]
+    async fn test_send_and_count() {
+        let handle = setup_metrics();
+        crate::metrics::update_limits_metrics(100, 1000);
+        // Other tests share the recorder but never get as far as these two.
+        let value = |name: &str| -> u64 {
+            let text = handle.render();
+            let line = text.lines().find(|l| l.starts_with(&format!("{name} ")));
+            line.unwrap().rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        let retries = value("smser_sms_retries_total");
+        let unconfirmed = value("smser_sms_unconfirmed_total");
+
+        let (url, _) = FakeModem::start(&["failed", "sent"]).await;
+        assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
+        assert_eq!(value("smser_sms_retries_total"), retries + 1);
+
+        // The retry counts even though the sequence then breaks off.
+        let (url, _) = FakeModem::start(&["failed", "failed", "no session"]).await;
+        assert!(
+            send_and_count(&url, TO, "hi", &fast_policy())
+                .await
+                .is_err()
+        );
+        assert_eq!(value("smser_sms_retries_total"), retries + 2);
+
+        let (url, _) = FakeModem::start(&["pending"]).await;
+        assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
+        assert_eq!(value("smser_sms_unconfirmed_total"), unconfirmed + 1);
+
+        let (url, _) = FakeModem::start(&["failed"]).await;
+        let failed = value("smser_sms_failed_total");
+        let err = send_and_count(&url, TO, "hi", &fast_policy())
+            .await
+            .unwrap_err();
+        assert!(value("smser_sms_failed_total") > failed);
+        // Alertmanager only retries 5xx.
+        assert_eq!(send_error_status(&err), StatusCode::BAD_GATEWAY);
+    }
+
     #[test]
     fn test_modem_health_response() {
         let (status, body) = modem_health_response(Some(&modem::ModemHealth {

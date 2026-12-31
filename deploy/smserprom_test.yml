@@ -63,3 +63,25 @@ tests:
     alert_rule_test:
       - eval_time: 10m
         alertname: SMSERDailyLimitCritical
+  - name: "SMSERSendFailed: Firing, then clearing"
+    interval: 5m
+    input_series:
+      - series: 'smser_sms_failed_total{app="smser", instance="localhost:1234", job="smser"}'
+        values: "0 0 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SMSERSendFailed
+      - eval_time: 15m
+        alertname: SMSERSendFailed
+        exp_alerts:
+          - exp_labels:
+              instance: "localhost:1234"
+              job: "smser"
+              app: "smser"
+              severity: "warning"
+              channel: "email"
+            exp_annotations:
+              summary: "SMSER could not send an SMS"
+              description: "SMSER (localhost:1234) failed to send at least one SMS in the last 30 minutes. An alert may not have reached the phone."
+      - eval_time: 60m
+        alertname: SMSERSendFailed

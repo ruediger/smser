@@ -257,7 +257,22 @@ pub fn setup_metrics() -> PrometheusHandle {
             describe_counter!(
                 "smser_sms_sent_total",
                 Unit::Count,
-                "Total number of SMS sent"
+                "Total number of SMS the modem reported as sent"
+            );
+            describe_counter!(
+                "smser_sms_failed_total",
+                Unit::Count,
+                "Messages that could not be sent, after any retries"
+            );
+            describe_counter!(
+                "smser_sms_unconfirmed_total",
+                Unit::Count,
+                "Messages accepted by the modem whose result could not be read"
+            );
+            describe_counter!(
+                "smser_sms_retries_total",
+                Unit::Count,
+                "Extra send attempts after the modem reported a failure"
             );
             describe_counter!(
                 "smser_http_requests_total",
@@ -383,6 +398,9 @@ pub fn update_limits_metrics(hourly: u32, daily: u32) {
     gauge!("smser_hourly_usage").set(0.0);
     gauge!("smser_daily_usage").set(0.0);
     counter!("smser_sms_sent_total").increment(0);
+    counter!("smser_sms_failed_total").increment(0);
+    counter!("smser_sms_unconfirmed_total").increment(0);
+    counter!("smser_sms_retries_total").increment(0);
 }
 
 pub fn update_client_limits_metrics(client_limits: &[ClientLimit]) {
