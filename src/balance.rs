@@ -159,12 +159,24 @@ pub fn latest_balance(config: &BalanceConfig, messages: &[SmsMessage]) -> Option
                 message_date: m.date.clone(),
             });
         }
-        debug!(
-            "Message from {} did not match the balance pattern",
-            config.from
-        );
+        debug!("Message from the balance sender did not match the balance pattern");
     }
     None
+}
+
+/// Replies in `messages` that do not parse and are newer than `after`, the date
+/// of the last balance that did. Dates sort as strings, see [`latest_balance`].
+pub fn malformed_replies<'a>(
+    config: &BalanceConfig,
+    messages: impl IntoIterator<Item = &'a SmsMessage>,
+    after: Option<&str>,
+) -> Vec<&'a SmsMessage> {
+    messages
+        .into_iter()
+        .filter(|m| m.phone.contains(&config.from))
+        .filter(|m| after.is_none_or(|date| m.date.as_str() > date))
+        .filter(|m| parse_value(&config.pattern, &m.content).is_none())
+        .collect()
 }
 
 fn now_unix() -> f64 {
@@ -215,13 +227,18 @@ pub fn record_balance(config: &BalanceConfig, balance: &ParsedBalance) {
 ///
 /// The gauge is deliberately left untouched -- a stale-but-real value is more
 /// useful than a fabricated one, and the staleness is visible via the timestamp.
-pub fn record_parse_failure(config: &BalanceConfig, content: &str) {
+pub fn record_parse_failure(config: &BalanceConfig, content: &str, log_sensitive: bool) {
     metrics::counter!("smser_balance_parse_failures_total").increment(1);
+    let preview = if log_sensitive {
+        let start: String = content.chars().take(60).collect();
+        format!(". First 60 chars: {}", start)
+    } else {
+        String::new()
+    };
     warn!(
         "Message from the {} balance sender did not match the configured pattern; \
-         balance left unchanged. First 60 chars: {}",
-        config.provider,
-        content.chars().take(60).collect::<String>()
+         balance left unchanged{}",
+        config.provider, preview
     );
 }
 

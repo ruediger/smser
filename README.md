@@ -107,6 +107,17 @@ smser --remote-url http://smser-server:8080 send --to +441234567890 --message "H
 
 While a server is running, send through it with `--remote-url`, not directly to the modem. The modem reports only its latest send, and `smser` keeps sends apart only within one process, so two programs sending at once can get each other's result.
 
+**Exit codes:**
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success |
+| 1 | Failure. For `send`, the message did not go out |
+| 2 | Invalid flags or configuration |
+| 3 | Unconfirmed: the message may have been sent. Never retry this automatically, it could arrive twice. Also used for a 502, 503 or 504 from a proxy in front of the server |
+
+With `--remote-url`, a 502 means failure only if it carries the header `x-smser-result: not-sent`. Older servers do not send that header, so upgrade the server too, or their send failures exit with 3 instead of 1.
+
 **Start the Server:**
 ```bash
 smser serve --port 8080
@@ -118,12 +129,13 @@ When running in server mode (`smser serve`), the following endpoints are availab
 
 *   **`POST /send-sms`**: Send a message.
     *   Body: `{"to": "+123...", "message": "Content"}`
-    *   Returns 200 with `"status": "success"` if the modem reported the message as sent, or `"status": "unconfirmed"` if it accepted the message but gave no clear result. Do not retry an unconfirmed message automatically: it may have been sent.
+    *   Returns 200 with `"status": "success"` if the modem reported the message as sent, or `"status": "unconfirmed"` if it is not known whether the message was sent. Do not retry an unconfirmed message automatically: it may have been sent.
+    *   Returns 400 for an empty number or message, 429 over the rate limit, and 5xx if the message was not sent. All of these carry the header `x-smser-result: not-sent`. A 5xx without it comes from a proxy, and the message may have been sent.
 *   **`GET /get-sms`**: Retrieve messages.
     *   Params: `count` (default 20), `box_type` (default LocalInbox).
 *   **`GET /metrics`**: Prometheus metrics endpoint.
 *   **`GET /status`**: HTML status dashboard.
-*   **`GET /flags`**: Every flag with its effective value and source (command line, env var, default). `?format=json` for JSON. Phone numbers are hidden unless `--log-sensitive` is on.
+*   **`GET /flags`**: Every flag with its effective value and source (command line, env var, default). `?format=json` for JSON. Phone numbers and the balance request text are hidden unless `--log-sensitive` is on.
 *   **`GET /health`**: Liveness check, returns `OK` whenever the server is up. Independent of the modem.
 *   **`GET /health/modem`**: `200` when the SIM is ready and registered on a network, `503` with the reason otherwise. Served from the background probe (every 5 minutes), not a live query.
 *   **`POST /alertmanager`**: Prometheus Alert Manager [webhook handler](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config).
@@ -140,6 +152,7 @@ When running in server mode (`smser serve`), the following endpoints are availab
     RUST_LOG=info smser serve --alert-to +441234567890 --hourly-limit 50 --daily-limit 500
     ```
 *   **Rate Limits**: Configurable via `--hourly-limit` (default 100) and `--daily-limit` (default 1000).
+    They count requests, not the SMS segments a long message is billed as. Usage is kept in memory, so a restart resets it. Scheduled balance requests are exempt.
 *   **SMS Polling**: Enable periodic polling of the modem inbox with `--poll-interval` (seconds). Set to `0` to disable (default `300`).
 
 #### TLS Configuration
@@ -153,17 +166,11 @@ smser serve --port 443 --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
 When TLS is enabled, you can optionally start an HTTP redirect server on a separate port:
 
 ```bash
-smser serve --port 443 --tls-cert cert.pem --tls-key key.pem --http-redirect-port 80
-```
-
-This will redirect all HTTP requests on port 80 to HTTPS on port 443.
-
-To ensure redirects go to the correct hostname (matching your TLS certificate), use `--redirect-host`:
-
-```bash
 smser serve --port 443 --tls-cert cert.pem --tls-key key.pem \
   --http-redirect-port 80 --redirect-host myserver.example.com
 ```
+
+This redirects all HTTP requests on port 80 to HTTPS on port 443. `--redirect-host` is required and should match your TLS certificate. The certificate and key must be given together.
 
 #### Per-Client Rate Limiting
 
@@ -237,10 +244,10 @@ smser serve \
 The `/metrics` endpoint exports the following Prometheus metrics:
 *   `smser_sms_sent_total`: SMS the modem reported as sent. The network took them; delivery to the phone is not checked.
 *   `smser_sms_failed_total`: Messages that could not be sent. Failures the modem reports are retried first; a missing session or a rejected message is not. Alert on this through something other than SMS.
-*   `smser_sms_unconfirmed_total`: Messages the modem accepted without a result that clearly belongs to them. Not retried, because that could send them twice.
+*   `smser_sms_unconfirmed_total`: Messages handed to the modem without a result that clearly belongs to them, or whose handover got no usable reply. Not retried, because that could send them twice.
 *   `smser_sms_retries_total`: Extra send attempts after the modem reported a failure, whatever came of them.
-*   `smser_sms_stored`: Number of SMS messages stored on the SIM.
-*   `smser_sms_country_total`: Total SMS sent by destination country code.
+*   `smser_sms_stored`: Number of messages in the modem's inbox, updated by SMS polling.
+*   `smser_sms_country_total`: Total SMS sent by calling code, such as `+44`. `unknown` for numbers in national form.
 *   `smser_http_requests_total`: HTTP request counts by endpoint.
 *   `smser_hourly_usage` / `smser_daily_usage`: Current global usage.
 *   `smser_hourly_limit` / `smser_daily_limit`: Configured global limits.
@@ -257,7 +264,7 @@ The `/metrics` endpoint exports the following Prometheus metrics:
 *   `smser_account_balance_timestamp_seconds`: Date of the reply the balance came from.
 *   `smser_balance_requests_sent_total`: Scheduled balance requests sent.
 *   `smser_balance_replies_parsed_total`: Balance values successfully parsed.
-*   `smser_balance_parse_failures_total`: Messages from the balance sender that did not match the pattern.
+*   `smser_balance_parse_failures_total`: Messages from the balance sender that did not match the pattern. Each message counts once.
 
 The modem metrics are probed on a timer independent of SMS traffic. That is
 deliberate: sends only happen when an alert fires, which can be weeks apart, so

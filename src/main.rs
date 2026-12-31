@@ -1,4 +1,4 @@
 #[tokio::main]
-async fn main() {
-    smser::cli::run().await;
+async fn main() -> std::process::ExitCode {
+    smser::cli::run().await
 }

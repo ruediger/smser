@@ -187,12 +187,6 @@ impl RateLimiter {
             // Increment client counters
             client_state.hourly_count += 1;
             client_state.daily_count += 1;
-
-            // Update client metrics
-            gauge!("smser_client_hourly_usage", "client" => client_name.to_string())
-                .set(client_state.hourly_count as f64);
-            gauge!("smser_client_daily_usage", "client" => client_name.to_string())
-                .set(client_state.daily_count as f64);
         }
         // If client name provided but not configured, just use global limits
 
@@ -200,11 +194,20 @@ impl RateLimiter {
         state.hourly_count += 1;
         state.daily_count += 1;
 
-        // Update global metrics
-        gauge!("smser_hourly_usage").set(state.hourly_count as f64);
-        gauge!("smser_daily_usage").set(state.daily_count as f64);
-
         Ok(())
+    }
+
+    /// Sets the usage gauges. Call this on every scrape: usage also falls when
+    /// a window expires, which no send announces.
+    pub fn publish_usage(&self) {
+        let status = self.get_status();
+        gauge!("smser_hourly_usage").set(status.hourly_usage as f64);
+        gauge!("smser_daily_usage").set(status.daily_usage as f64);
+        for cs in self.get_client_status() {
+            gauge!("smser_client_hourly_usage", "client" => cs.name.clone())
+                .set(cs.hourly_usage as f64);
+            gauge!("smser_client_daily_usage", "client" => cs.name).set(cs.daily_usage as f64);
+        }
     }
 
     pub fn get_status(&self) -> RateLimitStatus {
@@ -267,7 +270,7 @@ pub fn setup_metrics() -> PrometheusHandle {
             describe_counter!(
                 "smser_sms_unconfirmed_total",
                 Unit::Count,
-                "Messages accepted by the modem whose result could not be read"
+                "Messages handed to the modem whose result could not be read"
             );
             describe_counter!(
                 "smser_sms_retries_total",
@@ -315,7 +318,7 @@ pub fn setup_metrics() -> PrometheusHandle {
             describe_gauge!(
                 "smser_sms_stored",
                 Unit::Count,
-                "Number of SMS messages stored on the SIM"
+                "Number of SMS messages in the modem's inbox"
             );
             describe_gauge!(
                 "smser_start_time_seconds",
@@ -518,9 +521,40 @@ mod tests {
     }
 
     #[test]
-    fn test_rate_limiter_reset_logic_simulated() {
-        // Since we can't easily mock Instant::now() without extra dependencies,
-        // we can at least test that if we manually manipulate the state (if it were accessible)
-        // but for now, the basic enforcement tests above cover the core logic.
+    fn test_usage_gauges_fall_when_the_window_expires() {
+        let handle = setup_metrics();
+        let limiter =
+            RateLimiter::new(100, 1000, vec![ClientLimit::parse("expiry:10:20").unwrap()]);
+        // Only the client gauges: other tests write the global ones.
+        let usage = |window: &str| {
+            limiter.publish_usage();
+            let name = format!("smser_client_{window}_usage{{client=\"expiry\"}} ");
+            let text = handle.render();
+            let line = text.lines().find(|l| l.starts_with(&name)).unwrap();
+            line[name.len()..].to_string()
+        };
+        assert_eq!((usage("hourly"), usage("daily")), ("0".into(), "0".into()));
+        limiter.check_and_increment(Some("expiry")).unwrap();
+        assert_eq!((usage("hourly"), usage("daily")), ("1".into(), "1".into()));
+
+        let age = |secs| {
+            let then = Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap();
+            let mut state = limiter.state.lock().unwrap();
+            state.last_reset_hour = then;
+            state.last_reset_day = then;
+            let client = state.client_state.get_mut("expiry").unwrap();
+            client.last_reset_hour = then;
+            client.last_reset_day = then;
+        };
+        age(3601);
+        // Reading the status first resets the counters, but not the gauges.
+        assert_eq!(limiter.get_status().hourly_usage, 0);
+        limiter.get_client_status();
+        assert_eq!((usage("hourly"), usage("daily")), ("0".into(), "1".into()));
+        age(86401);
+        assert_eq!((usage("hourly"), usage("daily")), ("0".into(), "0".into()));
+        assert_eq!(limiter.get_status().daily_usage, 0);
     }
 }
