@@ -2,9 +2,7 @@ use quick_xml::de::from_str;
 use quick_xml::se::to_string;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::warn;
 
 // Re-export types for backwards compatibility
@@ -375,16 +373,12 @@ fn same_number(a: &str, b: &str) -> bool {
     !a.is_empty() && a == tail(b)
 }
 
-async fn get_xml<T: serde::de::DeserializeOwned>(
-    modem_url: &str,
-    session_id: &str,
-    path: &str,
-) -> Result<T, Error> {
+async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<SendStatus, Error> {
     let client = HttpClient::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let text = client
-        .get(format!("{}{}", modem_url, path))
+        .get(format!("{}/api/sms/send-status", modem_url))
         .header("Cookie", format!("SessionID={}", session_id))
         .send()
         .await?
@@ -397,12 +391,7 @@ async fn get_xml<T: serde::de::DeserializeOwned>(
             message: err.message,
         });
     }
-    Ok(from_str(&text)?)
-}
-
-async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<SendStatus, Error> {
-    let response: SendStatusResponse =
-        get_xml(modem_url, session_id, "/api/sms/send-status").await?;
+    let response: SendStatusResponse = from_str(&text)?;
     Ok(response.status_for(to))
 }
 
@@ -411,7 +400,8 @@ async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<
 pub struct SendPolicy {
     /// Delay between status checks.
     pub poll_interval: Duration,
-    /// How long to wait for a result before giving up on knowing.
+    /// How long to wait for a result before giving up on knowing. Without a
+    /// signal an E3372 takes 33 s to report a failure, so this must be longer.
     pub poll_timeout: Duration,
     /// Pause before each retry. Its length is the number of retries.
     pub retry_delays: Vec<Duration>,
@@ -420,8 +410,8 @@ pub struct SendPolicy {
 impl Default for SendPolicy {
     fn default() -> Self {
         Self {
-            poll_interval: Duration::from_secs(1),
-            poll_timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(500),
+            poll_timeout: Duration::from_secs(90),
             retry_delays: vec![Duration::from_secs(5), Duration::from_secs(15)],
         }
     }
@@ -444,80 +434,13 @@ pub struct SendReport {
     pub result: Result<SendOutcome, Error>,
 }
 
-/// Serialises sends, and remembers the recent ones per modem URL.
-///
 /// The modem reports only the status of its latest send, so a send and its
 /// confirmation must not overlap with another one.
 ///
 /// This covers one process only. Another program sending through the same modem
 /// at the same time, including a second `smser` without `--remote-url`, can
 /// cause a wrong result. The README tells users not to do that.
-static SENDS: LazyLock<tokio::sync::Mutex<HashMap<String, Ledger>>> =
-    LazyLock::new(Default::default);
-
-/// How long after a send the modem may still report its result or file it. An
-/// assumption: it only has to be longer than the real delay.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Messages the modem took that could still change its status or counts, and so
-/// be mistaken for the result of a later send.
-///
-/// The modem can report a result before it counts the message, and can report
-/// it after we stopped waiting.
-#[derive(Debug, Default)]
-struct Ledger {
-    unsettled: Vec<Submission>,
-    /// Messages in the outbox and drafts when last read.
-    counted: Option<u32>,
-}
-
-#[derive(Debug)]
-struct Submission {
-    to: String,
-    at: Instant,
-    /// Whether its result was seen. It may still have to be counted.
-    resolved: bool,
-}
-
-impl Ledger {
-    /// Drops messages that have been counted since the last call, and those too
-    /// old to matter.
-    fn settle(&mut self, counts: Option<&SmsCounts>, now: Instant) {
-        if let Some(counts) = counts {
-            let total = counts.total();
-            let filed = self.counted.map_or(0, |old| total.saturating_sub(old));
-            for _ in 0..filed {
-                // Which one was filed is unknown. Keep those without a result,
-                // as they do more harm, then the oldest. Keeping newer ones
-                // would let a single miscount live on for as long as there is
-                // traffic, instead of ageing out.
-                let resolved = self.unsettled.iter().rposition(|s| s.resolved);
-                match resolved {
-                    Some(i) => drop(self.unsettled.remove(i)),
-                    None => drop(self.unsettled.pop()),
-                }
-            }
-            self.counted = Some(total);
-        }
-        self.unsettled
-            .retain(|s| now.saturating_duration_since(s.at) < SETTLE_TIMEOUT);
-    }
-
-    fn submitted(&mut self, to: &str, now: Instant) {
-        self.unsettled.push(Submission {
-            to: to.to_string(),
-            at: now,
-            resolved: false,
-        });
-    }
-
-    /// Whether a result for `to` could still come from an earlier send.
-    fn awaits_result(&self, to: &str) -> bool {
-        self.unsettled
-            .iter()
-            .any(|s| !s.resolved && same_number(&s.to, to))
-    }
-}
+static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Sends an SMS, waits for the modem to report the result, and retries if it
 /// failed.
@@ -546,26 +469,23 @@ async fn send_with_retries(
     loop {
         // The lock is released between attempts so others can send.
         let status = {
-            let mut sends = SENDS.lock().await;
-            let ledger = sends.entry(modem_url.to_string()).or_default();
-            let before = Baseline::read(modem_url, to, ledger).await;
+            let _guard = SEND_LOCK.lock().await;
             let (session_id, token) = get_session_info(modem_url)
                 .await
                 .map_err(|e| Error::SessionUnavailable(Box::new(e)))?;
-            *attempts += 1;
-            let sent = send_sms(modem_url, &session_id, &token, to, message, false).await;
-            // On any other error the modem may still have taken the message.
-            if !matches!(sent, Err(Error::ModemError { .. })) {
-                ledger.submitted(to, Instant::now());
-            }
-            match sent {
-                Ok(()) => {
-                    let result = wait_for_result(modem_url, session_id, to, before, policy).await;
-                    if let Some(submission) = ledger.unsettled.last_mut() {
-                        submission.resolved = result.is_some();
-                    }
-                    result
+            // An earlier send to this number that is still in progress, after we
+            // stopped waiting for it, would look like this one.
+            let idle = match get_send_status(modem_url, &session_id, to).await {
+                Ok(status) => status != SendStatus::Sending,
+                Err(e) => {
+                    warn!("Could not read SMS send status before sending: {}", e);
+                    false
                 }
+            };
+            *attempts += 1;
+            match send_sms(modem_url, &session_id, &token, to, message, false).await {
+                Ok(()) if idle => wait_for_result(modem_url, session_id, to, policy).await,
+                Ok(()) => None,
                 // An earlier attempt is known to have failed, so report that
                 // rather than a rejected request, which callers do not retry.
                 Err(e @ Error::ModemError { .. }) if *attempts > 1 => {
@@ -601,34 +521,6 @@ async fn send_with_retries(
     }
 }
 
-/// Message counts from `/api/sms/sms-count`. The modem files a message it sent
-/// in the outbox and one it could not send in the drafts.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename = "response")]
-struct SmsCounts {
-    #[serde(rename = "LocalOutbox")]
-    local_outbox: u32,
-    #[serde(rename = "LocalDraft")]
-    local_draft: u32,
-    #[serde(rename = "SimOutbox", default)]
-    sim_outbox: u32,
-    #[serde(rename = "SimDraft", default)]
-    sim_draft: u32,
-}
-
-impl SmsCounts {
-    fn filed_as(&self, result: SendResult) -> u32 {
-        match result {
-            SendResult::Sent => self.local_outbox + self.sim_outbox,
-            SendResult::Failed => self.local_draft + self.sim_draft,
-        }
-    }
-
-    fn total(&self) -> u32 {
-        self.filed_as(SendResult::Sent) + self.filed_as(SendResult::Failed)
-    }
-}
-
 /// A final result of one send.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SendResult {
@@ -636,99 +528,35 @@ enum SendResult {
     Failed,
 }
 
-async fn get_sms_counts(modem_url: &str, session_id: &str) -> Result<SmsCounts, Error> {
-    get_xml(modem_url, session_id, "/api/sms/sms-count").await
-}
-
-/// The modem's state just before a send, used to tell the result of that send
-/// from one left over from an earlier message to the same number.
-///
-/// Anything that could not be read is `None`. That never stops a send, it only
-/// makes its result harder to confirm.
-#[derive(Debug, Default)]
-struct Baseline {
-    status: Option<SendStatus>,
-    counts: Option<SmsCounts>,
-    /// Earlier messages that may still be added to the counts.
-    unfiled: u32,
-    /// An earlier send to this number may still report its result, so a change
-    /// of status proves nothing.
-    awaits_earlier: bool,
-}
-
-impl Baseline {
-    async fn read(modem_url: &str, to: &str, ledger: &mut Ledger) -> Self {
-        let (status, counts) = match get_session_info(modem_url).await {
-            Ok((session_id, _)) => (
-                get_send_status(modem_url, &session_id, to).await.ok(),
-                get_sms_counts(modem_url, &session_id).await.ok(),
-            ),
-            Err(_) => (None, None),
-        };
-        ledger.settle(counts.as_ref(), Instant::now());
-        Self {
-            status,
-            counts,
-            unfiled: ledger.unsettled.len() as u32,
-            awaits_earlier: ledger.awaits_result(to),
-        }
-    }
-
-    /// Whether a change from the status before the send must be due to it.
-    fn status_is_usable(&self) -> bool {
-        !self.awaits_earlier && !matches!(self.status, None | Some(SendStatus::Sending))
-    }
-
-    /// Whether more messages were filed with this result than earlier sends can
-    /// account for, so that this send must be one of them.
-    fn proves_filed(&self, result: SendResult, now: &SmsCounts) -> bool {
-        self.counts.is_some_and(|before| {
-            now.filed_as(result).saturating_sub(before.filed_as(result)) > self.unfiled
-        })
-    }
-}
-
 /// Polls until the modem reports a result for this send. `None` means it never
-/// did, or that the result might belong to an earlier send.
+/// did, or that the result might be left over from an earlier send.
+///
+/// The modem keeps showing the previous result until it starts on the new
+/// message, and that may be for the same number. So a result only counts once
+/// this send was seen in progress. Recorded on an E3372 (firmware
+/// 22.200.05.00.00) on 2026-12-30: the old result is replaced within 0.2 s, and
+/// the message is then in progress for 3 s (one part, sent), 7.5 s (two parts,
+/// sent) or 33 s (no signal, failed). Polling every 500 ms does not miss that.
 async fn wait_for_result(
     modem_url: &str,
     mut session_id: String,
     to: &str,
-    before: Baseline,
     policy: &SendPolicy,
 ) -> Option<SendResult> {
     let poll = async {
-        // Whether this send was seen in progress, so that any result is its own.
         let mut seen_sending = false;
         loop {
-            let result = match get_send_status(modem_url, &session_id, to).await {
-                Ok(SendStatus::Sent) => Some((SendStatus::Sent, SendResult::Sent)),
-                Ok(SendStatus::Failed) => Some((SendStatus::Failed, SendResult::Failed)),
-                Ok(SendStatus::Sending) => {
-                    // Unless it may be an earlier send that is in progress.
-                    seen_sending = before.status_is_usable();
-                    None
-                }
-                // Says nothing about this send, so an old result stays suspect.
-                Ok(SendStatus::Unrelated) => None,
+            match get_send_status(modem_url, &session_id, to).await {
+                Ok(SendStatus::Sending) => seen_sending = true,
+                Ok(SendStatus::Sent) if seen_sending => return SendResult::Sent,
+                Ok(SendStatus::Failed) if seen_sending => return SendResult::Failed,
+                Ok(_) => {}
                 Err(e) => {
                     warn!("Could not read SMS send status: {}", e);
                     // The session may have expired.
                     if let Ok((fresh, _)) = get_session_info(modem_url).await {
                         session_id = fresh;
                     }
-                    None
-                }
-            };
-            if let Some((status, result)) = result {
-                let changed = before.status_is_usable() && before.status != Some(status);
-                if seen_sending || changed {
-                    return result;
-                }
-                if let Ok(counts) = get_sms_counts(modem_url, &session_id).await
-                    && before.proves_filed(result, &counts)
-                {
-                    return result;
                 }
             }
             tokio::time::sleep(policy.poll_interval).await;
@@ -903,11 +731,10 @@ mod health_tests {
 
 /// Replies that must not be read as a send status.
 #[cfg(test)]
-const NOT_A_STATUS: [&str; 4] = [
+const NOT_A_STATUS: [&str; 3] = [
     "<error><code>125002</code></error>",
     "<response/>",
     "<html>Unavailable</html>",
-    "",
 ];
 
 #[cfg(test)]
@@ -932,92 +759,11 @@ mod send_status_tests {
         assert_eq!(status(sent, "+447700900456"), SendStatus::Unrelated);
     }
 
-    const NUMBER: &str = "+447700900123";
-
-    fn counts(total: u32) -> SmsCounts {
-        SmsCounts {
-            local_outbox: total,
-            local_draft: 0,
-            sim_outbox: 0,
-            sim_draft: 0,
-        }
-    }
-
-    #[test]
-    fn test_ledger_recovers_from_a_missed_count_under_traffic() {
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut ledger = Ledger::default();
-        // The counts cannot be read before the first send.
-        ledger.settle(None, at(0));
-        ledger.submitted(NUMBER, at(0));
-        ledger.unsettled[0].resolved = true;
-        // Healthy sends every five minutes, each filed at once.
-        for (i, expected) in [(1, 1), (2, 0), (3, 0), (4, 0)] {
-            ledger.settle(Some(&counts(10 + i)), at(300 * u64::from(i)));
-            assert_eq!(ledger.unsettled.len(), expected, "send {i}");
-            ledger.submitted(NUMBER, at(300 * u64::from(i)));
-            ledger.unsettled.last_mut().unwrap().resolved = true;
-        }
-    }
-
-    #[test]
-    fn test_ledger_keeps_counting_across_a_missed_read() {
-        let now = Instant::now();
-        let mut ledger = Ledger::default();
-        ledger.settle(Some(&counts(10)), now);
-        ledger.submitted(NUMBER, now);
-        ledger.settle(None, now);
-        ledger.submitted(NUMBER, now);
-        ledger.settle(Some(&counts(11)), now);
-        assert_eq!(ledger.unsettled.len(), 1);
-        ledger.settle(Some(&counts(12)), now);
-        assert!(ledger.unsettled.is_empty());
-    }
-
-    #[test]
-    fn test_ledger_keeps_sends_without_a_result() {
-        let now = Instant::now();
-        let mut ledger = Ledger::default();
-        ledger.settle(Some(&counts(10)), now);
-        ledger.submitted(NUMBER, now);
-        ledger.submitted(NUMBER, now);
-        ledger.unsettled[1].resolved = true;
-        // Either may have been filed.
-        ledger.settle(Some(&counts(11)), now);
-        assert!(ledger.awaits_result("07700 900123"));
-        assert!(!ledger.awaits_result("+447700900456"));
-        ledger.settle(None, now + SETTLE_TIMEOUT);
-        assert!(!ledger.awaits_result(NUMBER));
-    }
-
     #[test]
     fn test_other_replies_are_not_a_status() {
         for body in super::NOT_A_STATUS {
             assert!(from_str::<SendStatusResponse>(body).is_err(), "{body}");
         }
-    }
-
-    #[test]
-    fn test_parse_sms_counts() {
-        // Seen on an E3372 on 2026-12-30.
-        let xml = r#"<?xml version="1.0" encoding="utf-8"?><response><LocalUnread>26</LocalUnread><LocalInbox>35</LocalInbox><LocalOutbox>196</LocalOutbox><LocalDraft>14</LocalDraft><LocalDeleted>0</LocalDeleted><SimUnread>0</SimUnread><SimInbox>0</SimInbox><SimOutbox>0</SimOutbox><SimDraft>0</SimDraft><LocalMax>500</LocalMax><SimMax>20</SimMax><SimUsed>0</SimUsed><NewMsg>0</NewMsg></response>"#;
-        let before: SmsCounts = from_str(xml).unwrap();
-        assert_eq!((before.local_outbox, before.local_draft), (196, 14));
-        assert_eq!(before.total(), 210);
-        let after = SmsCounts {
-            local_draft: 15,
-            ..before
-        };
-        let mut baseline = Baseline {
-            counts: Some(before),
-            ..Default::default()
-        };
-        assert!(baseline.proves_filed(SendResult::Failed, &after));
-        assert!(!baseline.proves_filed(SendResult::Sent, &after));
-        // The new draft may be the earlier message.
-        baseline.unfiled = 1;
-        assert!(!baseline.proves_filed(SendResult::Failed, &after));
     }
 }
 
@@ -1038,16 +784,12 @@ pub(crate) mod send_tests {
 
     /// Each send takes the next scripted step; the last one repeats.
     ///
-    /// - `sent`, `failed`: the result is there at once, with no pending phase.
-    /// - `late sent`, `late failed`: the previous status stays up for a while.
+    /// - `sent`, `failed`: as the real modem does it. The previous status stays
+    ///   for a moment, then the send is in progress, then the result is there.
+    /// - `sent, unseen`, `failed, unseen`: the same, but never in progress.
     /// - `stuck`: accepted, but the previous status never changes.
-    /// - `pending`: the previous status is cleared and no result follows.
+    /// - `pending`: in progress for ever.
     /// - `error`: accepted, but the status cannot be read.
-    /// - `sent, filed late`, `failed, filed late`: the result is there at once,
-    ///   but the counts follow only during the next send.
-    /// - `sending, sent`: shown as in progress first, and never filed.
-    /// - `sent, not filed`: no pending phase, and never filed.
-    /// - `sending, sent late`: shown as in progress only after a while, then sent.
     /// - `rejected`: the modem refuses the message.
     /// - `no session`: no session can be opened for this send.
     #[derive(Clone)]
@@ -1057,148 +799,73 @@ pub(crate) mod send_tests {
         script: Vec<&'static str>,
         /// Steps taken, including rejected ones.
         sends: usize,
-        /// Shown by send-status: `sending`, `sent`, `failed`, `error` or nothing.
-        shown: &'static str,
-        /// Result still to come, after this many more status reads.
-        upcoming: Option<(&'static str, u32)>,
-        /// Results still to be counted, after this many more count reads.
-        unfiled: Vec<(&'static str, u32)>,
-        /// How many of the next count reads fail.
-        count_errors: u32,
-        /// Bodies to answer the next status reads with, instead of the status.
-        /// `503` is an HTTP error around an otherwise valid reply.
-        replies: VecDeque<Option<&'static str>>,
-        outbox: u32,
-        drafts: u32,
+        /// What the next status reads show: `sending`, `sent`, `failed`, `503`,
+        /// a whole reply, or nothing. The last one stays.
+        shown: VecDeque<&'static str>,
     }
 
     impl FakeState {
-        fn step(&self, n: usize) -> &'static str {
-            self.script[n.min(self.script.len() - 1)]
-        }
-
-        fn finish(&mut self, result: &'static str) {
-            self.shown = result;
-            self.file(result);
-        }
-
-        fn file(&mut self, result: &str) {
-            match result {
-                "sent" => self.outbox += 1,
-                "failed" => self.drafts += 1,
-                _ => {}
-            }
+        fn step(&self) -> &'static str {
+            self.script[self.sends.min(self.script.len() - 1)]
         }
 
         fn session(&self) -> &'static str {
-            if self.step(self.sends) == "no session" {
+            if self.step() == "no session" {
                 return "unavailable";
             }
             "<response><SesInfo>SessionID=s</SesInfo><TokInfo>t</TokInfo></response>"
         }
 
         fn send(&mut self) -> &'static str {
-            let step = self.step(self.sends);
+            let step = self.step();
             self.sends += 1;
-            match step {
+            self.shown.extend(match step {
                 "rejected" => return "<error><code>113018</code><message></message></error>",
-                "late sent" => self.upcoming = Some(("sent", 3)),
-                "late failed" => self.upcoming = Some(("failed", 3)),
-                "stuck" => {}
-                "sent, filed late" => {
-                    self.shown = "sent";
-                    self.unfiled.push(("sent", 1));
-                }
-                "failed, filed late" => {
-                    self.shown = "failed";
-                    self.unfiled.push(("failed", 1));
-                }
-                "sent, not filed" => self.shown = "sent",
-                "sending, sent" => {
-                    self.shown = "sending";
-                    self.upcoming = Some(("sent, not filed", 1));
-                }
-                "sending, sent late" => {
-                    self.shown = "";
-                    self.upcoming = Some(("sending", 2));
-                }
-                result => self.finish(result),
-            }
+                "sent" => vec!["sending", "sent"],
+                "failed" => vec!["sending", "failed"],
+                "sent, unseen" => vec!["sent"],
+                "failed, unseen" => vec!["failed"],
+                "stuck" => vec![],
+                "pending" => vec!["sending"],
+                "error" => vec!["<error><code>125002</code><message></message></error>"],
+                other => panic!("unknown step {other}"),
+            });
             "<response>OK</response>"
         }
 
         fn status(&mut self) -> (StatusCode, String) {
-            let mut code = StatusCode::OK;
-            match self.replies.pop_front().flatten() {
-                Some("503") => code = StatusCode::SERVICE_UNAVAILABLE,
-                Some(body) => return (code, body.to_string()),
-                None => {}
+            let shown = self.shown[0];
+            if self.shown.len() > 1 {
+                self.shown.pop_front();
             }
-            match self.upcoming.take() {
-                Some(("sent, not filed", 0)) => self.shown = "sent",
-                Some(("sending", 0)) => {
-                    self.shown = "sending";
-                    self.upcoming = Some(("sent", 1));
-                }
-                Some((result, 0)) => self.finish(result),
-                Some((result, n)) => self.upcoming = Some((result, n - 1)),
-                None => {}
-            }
-            let (sending, suc, fail) = match self.shown {
-                "sending" => (TO, "", ""),
-                "sent" => ("", TO, ""),
-                "failed" => ("", "", TO),
-                "error" => {
-                    let body = "<error><code>125002</code><message></message></error>";
-                    return (code, body.to_string());
-                }
-                _ => ("", "", ""),
+            let (code, sending, suc, fail) = match shown {
+                "sending" => (StatusCode::OK, TO, "", ""),
+                "sent" => (StatusCode::OK, "", TO, ""),
+                "failed" => (StatusCode::OK, "", "", TO),
+                "" => (StatusCode::OK, "", "", ""),
+                // Must not count, even though it looks like a send in progress.
+                "503" => (StatusCode::SERVICE_UNAVAILABLE, TO, "", ""),
+                body => return (StatusCode::OK, body.to_string()),
             };
-            // An HTTP error must not count, even if the body looks like a send
-            // in progress.
-            let sending = if code.is_success() { sending } else { TO };
             let body = format!(
                 "<response><Phone>{sending}</Phone><SucPhone>{suc}</SucPhone>\
                  <FailPhone>{fail}</FailPhone></response>"
             );
             (code, body)
         }
-
-        fn counts(&mut self) -> String {
-            if self.count_errors > 0 {
-                self.count_errors -= 1;
-                return "<error><code>125002</code><message></message></error>".to_string();
-            }
-            for (result, reads) in std::mem::take(&mut self.unfiled) {
-                match reads {
-                    0 => self.file(result),
-                    n => self.unfiled.push((result, n - 1)),
-                }
-            }
-            format!(
-                "<response><LocalOutbox>{}</LocalOutbox><LocalDraft>{}</LocalDraft></response>",
-                self.outbox, self.drafts
-            )
-        }
     }
 
     impl FakeModem {
         pub(crate) async fn start(script: &[&'static str]) -> (String, Self) {
-            Self::start_after("", script).await
+            Self::start_after(&[""], script).await
         }
 
-        /// Starts with `previous` left over from an earlier send to `TO`.
-        async fn start_after(previous: &'static str, script: &[&'static str]) -> (String, Self) {
+        /// Starts with `shown` as the status before the first send.
+        async fn start_after(shown: &[&'static str], script: &[&'static str]) -> (String, Self) {
             let modem = FakeModem(Arc::new(Mutex::new(FakeState {
                 script: script.to_vec(),
                 sends: 0,
-                shown: previous,
-                upcoming: None,
-                unfiled: Vec::new(),
-                count_errors: 0,
-                replies: VecDeque::new(),
-                outbox: 196,
-                drafts: 14,
+                shown: shown.iter().copied().collect(),
             })));
             let app = Router::new()
                 .route(
@@ -1213,15 +880,9 @@ pub(crate) mod send_tests {
                     "/api/sms/send-status",
                     get(|State(m): State<FakeModem>| async move { m.0.lock().unwrap().status() }),
                 )
-                .route(
-                    "/api/sms/sms-count",
-                    get(|State(m): State<FakeModem>| async move { m.0.lock().unwrap().counts() }),
-                )
                 .with_state(modem.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            // An earlier test may have used the same port.
-            SENDS.lock().await.remove(&url);
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             (url, modem)
         }
@@ -1241,37 +902,37 @@ pub(crate) mod send_tests {
 
     /// Returns the result and checks that `attempts` matches what the modem saw.
     async fn run_after(
-        previous: &'static str,
+        shown: &[&'static str],
         script: &[&'static str],
     ) -> (Result<SendOutcome, Error>, u32) {
-        let (url, modem) = FakeModem::start_after(previous, script).await;
+        let (url, modem) = FakeModem::start_after(shown, script).await;
         let report = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
         assert_eq!(report.attempts as usize, modem.sends());
         (report.result, report.attempts)
     }
 
     async fn run(script: &[&'static str]) -> (Result<SendOutcome, Error>, u32) {
-        run_after("", script).await
+        run_after(&[""], script).await
     }
 
     #[tokio::test]
-    async fn test_confirmed_first_time() {
-        let (result, attempts) = run(&["sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 1);
-    }
-
-    #[tokio::test]
-    async fn test_failure_is_retried() {
-        let (result, attempts) = run(&["failed", "sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 2);
+    async fn test_result_does_not_depend_on_the_previous_one() {
+        for previous in ["", "sent", "failed"] {
+            for (script, expected) in [
+                (vec!["sent"], 1),
+                (vec!["failed", "sent"], 2),
+                (vec!["failed", "failed", "sent"], 3),
+            ] {
+                let (result, attempts) = run_after(&[previous], &script).await;
+                let case = format!("{previous:?}, {script:?}");
+                assert_eq!(result.unwrap(), SendOutcome::Sent, "{case}");
+                assert_eq!(attempts, expected, "{case}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn test_gives_up_after_all_retries() {
-        // Every retry follows a failure to the same number and never shows a
-        // pending phase, so only the draft count proves the result is new.
         let (result, attempts) = run(&["failed"]).await;
         assert!(matches!(result, Err(Error::SendFailed { attempts: 3 })));
         assert_eq!(attempts, 3);
@@ -1279,46 +940,46 @@ pub(crate) mod send_tests {
 
     #[tokio::test]
     async fn test_unknown_result_is_not_retried() {
-        // Retrying could deliver the same message twice.
-        for script in ["pending", "error"] {
-            let (result, attempts) = run(&[script]).await;
-            assert_eq!(result.unwrap(), SendOutcome::Unconfirmed, "{script}");
-            assert_eq!(attempts, 1, "{script}");
+        // Retrying could deliver the same message twice. A result that was never
+        // preceded by this send being in progress may be an old one.
+        for previous in ["", "sent", "failed"] {
+            for step in [
+                "pending",
+                "error",
+                "stuck",
+                "sent, unseen",
+                "failed, unseen",
+            ] {
+                let (result, attempts) = run_after(&[previous], &[step]).await;
+                let case = format!("{previous:?}, {step}");
+                assert_eq!(result.unwrap(), SendOutcome::Unconfirmed, "{case}");
+                assert_eq!(attempts, 1, "{case}");
+            }
         }
     }
 
     #[tokio::test]
-    async fn test_leftover_result_is_not_trusted() {
+    async fn test_unreadable_status_does_not_refresh_an_old_result() {
         for previous in ["sent", "failed"] {
-            let (result, attempts) = run_after(previous, &["stuck"]).await;
-            assert_eq!(result.unwrap(), SendOutcome::Unconfirmed, "{previous}");
-            assert_eq!(attempts, 1, "{previous}");
+            for bad in NOT_A_STATUS.into_iter().chain(["503"]) {
+                // The first read is the one before the send.
+                for shown in [vec![bad, previous], vec![previous, bad, previous]] {
+                    let (result, attempts) = run_after(&shown, &["stuck"]).await;
+                    assert_eq!(result.unwrap(), SendOutcome::Unconfirmed, "{shown:?}");
+                    assert_eq!(attempts, 1, "{shown:?}");
+                }
+            }
         }
     }
 
     #[tokio::test]
-    async fn test_leftover_success_does_not_hide_failure() {
-        let (result, attempts) = run_after("sent", &["late failed", "sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 2);
-    }
-
-    #[tokio::test]
-    async fn test_leftover_failure_does_not_cause_duplicate() {
-        let (result, attempts) = run_after("failed", &["late sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 1);
-        // The same during a retry sequence.
-        let (result, attempts) = run(&["failed", "late sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 2);
-    }
-
-    #[tokio::test]
-    async fn test_repeated_success_without_pending_phase() {
-        let (result, attempts) = run_after("sent", &["sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 1);
+    async fn test_earlier_send_still_in_progress_is_not_mistaken_for_this_one() {
+        for result in ["sent", "failed"] {
+            let shown = ["sending", "sending", result];
+            let (result, attempts) = run_after(&shown, &["stuck"]).await;
+            assert_eq!(result.unwrap(), SendOutcome::Unconfirmed);
+            assert_eq!(attempts, 1);
+        }
     }
 
     #[tokio::test]
@@ -1335,110 +996,5 @@ pub(crate) mod send_tests {
         let (result, attempts) = run(&["rejected"]).await;
         assert!(matches!(result, Err(Error::ModemError { .. })));
         assert_eq!(attempts, 1);
-    }
-
-    #[tokio::test]
-    async fn test_unreadable_status_does_not_refresh_a_leftover() {
-        for previous in ["sent", "failed"] {
-            for bad in NOT_A_STATUS.into_iter().chain(["503"]) {
-                // The first status read is the baseline.
-                for replies in [vec![Some(bad)], vec![None, Some(bad)]] {
-                    let case = format!("{previous}, {replies:?}");
-                    let (url, modem) = FakeModem::start_after(previous, &["stuck"]).await;
-                    modem.0.lock().unwrap().replies = replies.into();
-                    let report = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
-                    assert_eq!(report.result.unwrap(), SendOutcome::Unconfirmed, "{case}");
-                    assert_eq!(modem.sends(), 1, "{case}");
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_late_filing_does_not_confirm_the_next_send() {
-        // A success filed during the next send must not confirm that one.
-        let (url, modem) = FakeModem::start(&["sent, filed late", "stuck"]).await;
-        let first = send_sms_confirmed(&url, TO, "one", &fast_policy()).await;
-        assert_eq!(first.result.unwrap(), SendOutcome::Sent);
-        let second = send_sms_confirmed(&url, TO, "two", &fast_policy()).await;
-        assert_eq!(second.result.unwrap(), SendOutcome::Unconfirmed);
-        assert_eq!(modem.0.lock().unwrap().outbox, 197);
-
-        // A failure filed during the retry must not cause another retry.
-        let (result, attempts) = run(&["failed, filed late", "stuck"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Unconfirmed);
-        assert_eq!(attempts, 2);
-    }
-
-    #[tokio::test]
-    async fn test_result_is_found_despite_late_filing() {
-        let (result, attempts) = run(&["failed, filed late", "failed", "sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 3);
-    }
-
-    #[tokio::test]
-    async fn test_result_after_sending_phase_is_trusted() {
-        let (result, attempts) = run_after("sent", &["sending, sent"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Sent);
-        assert_eq!(attempts, 1);
-    }
-
-    #[tokio::test]
-    async fn test_result_of_a_send_still_in_progress_is_not_trusted() {
-        let (result, attempts) = run_after("sending", &["sent, not filed"]).await;
-        assert_eq!(result.unwrap(), SendOutcome::Unconfirmed);
-        assert_eq!(attempts, 1);
-    }
-
-    /// Gives up after one status read, before a late result is there.
-    fn impatient_policy() -> SendPolicy {
-        SendPolicy {
-            poll_interval: Duration::from_secs(1),
-            ..fast_policy()
-        }
-    }
-
-    #[tokio::test]
-    async fn test_result_after_timeout_does_not_count_for_the_next_send() {
-        for late in ["late sent", "late failed", "sending, sent late"] {
-            let (url, modem) = FakeModem::start(&[late, "stuck"]).await;
-            let first = send_sms_confirmed(&url, TO, "one", &impatient_policy()).await;
-            assert_eq!(first.result.unwrap(), SendOutcome::Unconfirmed, "{late}");
-            let second = send_sms_confirmed(&url, TO, "two", &fast_policy()).await;
-            assert_eq!(second.result.unwrap(), SendOutcome::Unconfirmed, "{late}");
-            assert_eq!(second.attempts, 1, "{late}");
-            assert_eq!(modem.sends(), 2, "{late}");
-            assert!(modem.0.lock().unwrap().upcoming.is_none(), "{late}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_send_after_timeout_is_confirmed_by_counts() {
-        // Both are filed during the second send, so it must be one of them.
-        let (url, _) = FakeModem::start(&["late sent", "sent"]).await;
-        let first = send_sms_confirmed(&url, TO, "one", &impatient_policy()).await;
-        assert_eq!(first.result.unwrap(), SendOutcome::Unconfirmed);
-        let second = send_sms_confirmed(&url, TO, "two", &fast_policy()).await;
-        assert_eq!(second.result.unwrap(), SendOutcome::Sent);
-    }
-
-    #[tokio::test]
-    async fn test_missed_count_is_forgotten_under_traffic() {
-        let (url, modem) = FakeModem::start_after("sent", &["sent"]).await;
-        modem.0.lock().unwrap().count_errors = u32::MAX;
-        let mut outcomes = Vec::new();
-        for _ in 0..6 {
-            let report = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
-            outcomes.push(report.result.unwrap());
-            modem.0.lock().unwrap().count_errors = 0;
-            // Five minutes pass.
-            for s in &mut SENDS.lock().await.get_mut(&url).unwrap().unsettled {
-                s.at -= Duration::from_secs(300);
-            }
-        }
-        // Unsure for as long as the uncounted message may matter, no longer.
-        assert_eq!(outcomes[0], SendOutcome::Unconfirmed);
-        assert_eq!(outcomes[3..], [SendOutcome::Sent; 3], "{outcomes:?}");
     }
 }
