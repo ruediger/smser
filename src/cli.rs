@@ -238,7 +238,7 @@ fn parse_alert_receiver(s: &str) -> Result<(String, String), String> {
     Ok((name, phone))
 }
 
-/// Flags whose values are phone numbers. Masked on `/flags` unless
+/// Flags whose values are phone numbers or message text. Masked on `/flags` unless
 /// `--log-sensitive` is on.
 #[cfg(feature = "server")]
 const SENSITIVE_FLAGS: &[&str] = &[
@@ -246,6 +246,8 @@ const SENSITIVE_FLAGS: &[&str] = &[
     "alert_receivers",
     "balance_from",
     "balance_request_to",
+    // Some providers want a PIN in it.
+    "balance_request_text",
 ];
 
 /// Resolve every global and `serve` flag to its effective value and the
@@ -343,6 +345,11 @@ async fn send_remote(
     };
     let status = res.status();
     let body = res.text().await.unwrap_or_default();
+    // A proxy in between can fail or time out after the server got the request.
+    // Its error says nothing about the SMS, unlike one from smser.
+    if matches!(status.as_u16(), 502..=504) && !body.starts_with("Failed to send") {
+        return Ok(RemoteSend::Unconfirmed(format!("{} - {}", status, body)));
+    }
     if !status.is_success() {
         return Err(format!(
             "Error sending SMS via remote server: {} - {}",
@@ -669,11 +676,15 @@ pub async fn run() -> ExitCode {
                 flags: collect_flags(&matches, log_sensitive),
             };
             if let Some(ref b) = config.balance {
-                let from = if log_sensitive { &b.from } else { "(hidden)" };
+                let (from, text) = if log_sensitive {
+                    (b.from.as_str(), b.request_text.as_str())
+                } else {
+                    ("(hidden)", "(hidden)")
+                };
                 if b.is_active() {
                     println!(
                         "Balance tracking: {} every {} day(s), replies from {}",
-                        b.request_text,
+                        text,
                         b.interval.as_secs() / 86_400,
                         from
                     );
@@ -978,10 +989,13 @@ mod tests {
             send_remote_against("200 OK", unconfirmed).await,
             Ok(RemoteSend::Unconfirmed("no result".to_string()))
         );
-        let err = send_remote_against("502 Bad Gateway", "modem failed")
+        let err = send_remote_against("502 Bad Gateway", "Failed to send SMS: x")
             .await
             .unwrap_err();
-        assert!(err.contains("502") && err.contains("modem failed"), "{err}");
+        assert!(
+            err.contains("502") && err.contains("Failed to send SMS: x"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

@@ -229,7 +229,16 @@ fn from_modem_encoding(bytes: &[u8]) -> String {
     let mut utf8 = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
     while let Some((&first, tail)) = rest.split_first() {
-        if let [0xED, a @ 0xA0..=0xAF, b, 0xED, c @ 0xB0..=0xBF, d, ..] = *rest {
+        if let [
+            0xED,
+            a @ 0xA0..=0xAF,
+            b @ 0x80..=0xBF,
+            0xED,
+            c @ 0xB0..=0xBF,
+            d @ 0x80..=0xBF,
+            ..,
+        ] = *rest
+        {
             let unit =
                 |high: u8, low: u8| 0xD000 | u16::from(high & 0x3F) << 6 | u16::from(low & 0x3F);
             if let Some(Ok(c)) = char::decode_utf16([unit(a, b), unit(c, d)]).next() {
@@ -769,9 +778,19 @@ mod health_tests {
             assert_eq!(from_modem_encoding(&to_modem_encoding(text)), text);
             assert_eq!(from_modem_encoding(text.as_bytes()), text);
         }
-        // Half a pair cannot be decoded, but must not break the rest.
-        let half = from_modem_encoding(b"a\xED\xA0\xBDb");
-        assert!(half.starts_with('a') && half.ends_with('b'), "{half}");
+        // A broken pair cannot be decoded, but must not swallow what follows.
+        for (broken, kept) in [
+            (&b"a\xED\xA0XYZ"[..], "aXYZ"),
+            (b"a\xED\xA0X\xED\xB8\x80b", "aXb"),
+            (b"a\xED\xA0\xBD\xED\xB8Xb", "aXb"),
+            (b"a\xED\xA0\xBDb", "ab"),
+            (b"a\xED\xA0\xBD\xED\xB8", "a"),
+            (b"a\xED\xB8\x80b", "ab"),
+        ] {
+            let text = from_modem_encoding(broken);
+            assert!(text.contains(char::REPLACEMENT_CHARACTER), "{text}");
+            assert_eq!(text.replace(char::REPLACEMENT_CHARACTER, ""), kept);
+        }
     }
 
     #[test]

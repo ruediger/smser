@@ -203,7 +203,7 @@ pub async fn start_server(
         let poll_balance = balance_state.clone();
         let mut poll_shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let mut seen: Option<SeenMessages> = None;
+            let mut seen = SeenMessages::default();
             let mut consecutive_errors: u32 = 0;
             let mut next_delay_secs = poll_interval_secs;
 
@@ -1341,30 +1341,51 @@ const POLL_PAGE_SIZE: u32 = 20;
 /// Enough for the 500 messages an E3372 can store.
 const POLL_MAX_PAGES: i32 = 25;
 
-/// Index and date of every message in the inbox at the last poll. The date is
-/// there because an index might be used again.
-type SeenMessages = HashSet<(i32, String)>;
+/// Identifies a message. The date is there because an index might be used again.
+type MessageKey = (i32, String);
 
-fn message_key(msg: &modem::SmsMessage) -> (i32, String) {
+fn message_key(msg: &modem::SmsMessage) -> MessageKey {
     (msg.index, msg.date.clone())
 }
 
-/// Reads the whole inbox, page by page.
-async fn read_inbox(modem_url: &str) -> Result<Vec<modem::SmsMessage>, ModemError> {
-    let mut keys = SeenMessages::new();
+/// What earlier polls have already dealt with.
+#[derive(Default)]
+struct SeenMessages {
+    /// The inbox at the last complete scan, plus what incomplete ones found since.
+    keys: HashSet<MessageKey>,
+    /// Whether any scan was complete yet. Until then, a message that is not in
+    /// `keys` may be an old one.
+    scanned: bool,
+}
+
+/// Reads one page of the inbox, newest messages first.
+async fn read_inbox_page(
+    modem_url: &str,
+    page_index: i32,
+) -> Result<Vec<modem::SmsMessage>, ModemError> {
+    let (session_id, token) = modem::get_session_info(modem_url).await?;
+    let params = modem::SmsListParams {
+        page_index,
+        box_type: BoxType::LocalInbox,
+        sort_type: SortType::Date,
+        read_count: POLL_PAGE_SIZE,
+        ascending: false,
+        unread_preferred: true,
+    };
+    let page = modem::get_sms_list(modem_url, &session_id, &token, params).await?;
+    Ok(page.messages.message)
+}
+
+/// Reads the whole inbox, page by page. If a page fails, returns the messages
+/// before it together with the error.
+async fn read_inbox(modem_url: &str) -> (Vec<modem::SmsMessage>, Result<(), ModemError>) {
+    let mut keys = HashSet::new();
     let mut messages = Vec::new();
     for page_index in 1..=POLL_MAX_PAGES {
-        let (session_id, token) = modem::get_session_info(modem_url).await?;
-        let params = modem::SmsListParams {
-            page_index,
-            box_type: BoxType::LocalInbox,
-            sort_type: SortType::Date,
-            read_count: POLL_PAGE_SIZE,
-            ascending: false,
-            unread_preferred: true,
+        let page = match read_inbox_page(modem_url, page_index).await {
+            Ok(page) => page,
+            Err(e) => return (messages, Err(e)),
         };
-        let page = modem::get_sms_list(modem_url, &session_id, &token, params).await?;
-        let page = page.messages.message;
         let is_last = page.len() < POLL_PAGE_SIZE as usize;
         // A message that arrives in between moves others to the next page.
         messages.extend(page.into_iter().filter(|m| keys.insert(message_key(m))));
@@ -1372,26 +1393,23 @@ async fn read_inbox(modem_url: &str) -> Result<Vec<modem::SmsMessage>, ModemErro
             break;
         }
     }
-    Ok(messages)
+    (messages, Ok(()))
 }
 
 /// Poll the modem for SMS messages and log them.
 ///
-/// `seen` is `None` on the first poll. Returns the number of messages in the
-/// inbox and how many new ones were logged.
+/// Returns the number of messages in the inbox and how many new ones were
+/// logged. If only part of the inbox could be read, that part is still dealt
+/// with before the error is returned, so that one bad old message cannot hide
+/// the new ones.
 async fn poll_sms(
     modem_url: &str,
     log_sensitive: bool,
-    seen: &mut Option<SeenMessages>,
+    seen: &mut SeenMessages,
     balance: Option<&Arc<BalanceState>>,
 ) -> Result<(usize, usize), ModemError> {
-    let messages = read_inbox(modem_url).await?;
-    gauge!("smser_sms_stored").set(messages.len() as f64);
-
-    let is_new = |msg: &modem::SmsMessage| {
-        seen.as_ref()
-            .is_none_or(|seen| !seen.contains(&message_key(msg)))
-    };
+    let (messages, scan) = read_inbox(modem_url).await;
+    let is_new = |msg: &modem::SmsMessage| !seen.keys.contains(&message_key(msg));
 
     let mut logged_count = 0usize;
     for msg in &messages {
@@ -1433,11 +1451,11 @@ async fn poll_sms(
             *observed = Some((parsed, now));
         }
 
-        // Count each malformed reply once, when it first shows up. After a
-        // restart everything is new, so leave out those that a valid reply has
-        // since superseded.
+        // Count each malformed reply once, when it first shows up. Until the
+        // first complete scan it may be an old one, so leave out those that a
+        // valid reply has since superseded.
         let superseded = match &*observed {
-            Some((balance, _)) if seen.is_none() => Some(balance.message_date.as_str()),
+            Some((balance, _)) if !seen.scanned => Some(balance.message_date.as_str()),
             _ => None,
         };
         let new_messages = messages.iter().filter(|m| is_new(m));
@@ -1449,7 +1467,14 @@ async fn poll_sms(
         }
     }
 
-    *seen = Some(messages.iter().map(message_key).collect());
+    let keys = messages.iter().map(message_key);
+    if let Err(e) = scan {
+        seen.keys.extend(keys);
+        return Err(e);
+    }
+    seen.keys = keys.collect();
+    seen.scanned = true;
+    gauge!("smser_sms_stored").set(messages.len() as f64);
     Ok((messages.len(), logged_count))
 }
 
@@ -1504,7 +1529,8 @@ mod tests {
 
     type Inbox = Arc<std::sync::Mutex<Vec<(i32, String, String)>>>;
 
-    /// A modem with only an inbox: index, date and content, newest first.
+    /// A modem with only an inbox: index, date and content, newest first. A page
+    /// with a message `broken` cannot be read.
     async fn inbox_modem() -> (String, Inbox) {
         async fn list(State(inbox): State<Inbox>, body: String) -> String {
             let number = |tag: &str| -> usize {
@@ -1514,6 +1540,9 @@ mod tests {
             let size = number("ReadCount");
             let skip = (number("PageIndex") - 1) * size;
             let inbox = inbox.lock().unwrap();
+            if inbox.iter().skip(skip).take(size).any(|m| m.2 == "broken") {
+                return "<response>".to_string();
+            }
             let page: Vec<String> = inbox
                 .iter()
                 .skip(skip)
@@ -1556,7 +1585,7 @@ mod tests {
     #[tokio::test]
     async fn test_poll_reads_all_pages() {
         let (url, inbox) = inbox_modem().await;
-        let mut seen = None;
+        let mut seen = SeenMessages::default();
         for size in [0, 19, 20, 45] {
             *inbox.lock().unwrap() = (0..size).rev().map(|i| sms(i, "hi")).collect();
             let (count, _) = poll_sms(&url, false, &mut seen, None).await.unwrap();
@@ -1571,40 +1600,97 @@ mod tests {
         assert_eq!(result, (46, 1));
     }
 
+    fn balance_state() -> Arc<BalanceState> {
+        Arc::new(BalanceState {
+            config: crate::balance::BalanceConfig {
+                from: "7950014111".to_string(),
+                pattern: regex::Regex::new("£([0-9.]+)").unwrap(),
+                provider: "test".to_string(),
+                currency: "GBP".to_string(),
+                request_to: None,
+                request_text: String::new(),
+                interval: Duration::from_secs(1),
+            },
+            observed: RwLock::new(None),
+            parse_failures: Default::default(),
+        })
+    }
+
+    async fn balance_and_failures(state: &BalanceState) -> (Option<f64>, u64) {
+        let observed = state.observed.read().await;
+        let value = observed.as_ref().map(|(b, _)| b.value);
+        let failures = &state.parse_failures;
+        (value, failures.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn test_poll_uses_the_pages_before_a_broken_one() {
+        let (url, inbox) = inbox_modem().await;
+        let bal = balance_state();
+        let mut seen = SeenMessages::default();
+        // Page one has a fresh balance and a newer malformed reply. Page two has
+        // the broken message and an old malformed reply.
+        let messages = |broken: &str| -> Vec<_> {
+            (0..25)
+                .rev()
+                .map(|i| match i {
+                    24 | 1 => sms(i, "bad"),
+                    3 => sms(i, broken),
+                    _ => sms(i, "£5"),
+                })
+                .collect()
+        };
+
+        *inbox.lock().unwrap() = messages("broken");
+        for _ in 0..2 {
+            let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+            assert!(result.is_err());
+            assert_eq!(balance_and_failures(&bal).await, (Some(5.0), 1));
+            assert_eq!((seen.keys.len(), seen.scanned), (20, false));
+        }
+
+        // Recovered: only page two is new, and its malformed reply is outdated.
+        *inbox.lock().unwrap() = messages("£5");
+        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        assert_eq!(result.unwrap(), (25, 5));
+        assert_eq!(balance_and_failures(&bal).await, (Some(5.0), 1));
+
+        // It breaks again while a message arrives. Page two is not forgotten.
+        *inbox.lock().unwrap() = messages("broken");
+        inbox.lock().unwrap().insert(0, sms(25, "£4"));
+        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        assert!(result.is_err());
+        assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
+        assert_eq!((seen.keys.len(), seen.scanned), (26, true));
+
+        // Not even page one: nothing changes.
+        inbox.lock().unwrap()[0] = sms(25, "broken");
+        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        assert!(result.is_err());
+        assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
+        assert_eq!(seen.keys.len(), 26);
+
+        *inbox.lock().unwrap() = messages("£5");
+        inbox.lock().unwrap().insert(0, sms(25, "£4"));
+        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        assert_eq!(result.unwrap(), (26, 0));
+        assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
+    }
+
     #[tokio::test]
     async fn test_poll_counts_each_malformed_balance_reply_once() {
         let (url, inbox) = inbox_modem().await;
-        let state = || {
-            Arc::new(BalanceState {
-                config: crate::balance::BalanceConfig {
-                    from: "7950014111".to_string(),
-                    pattern: regex::Regex::new("£([0-9.]+)").unwrap(),
-                    provider: "test".to_string(),
-                    currency: "GBP".to_string(),
-                    request_to: None,
-                    request_text: String::new(),
-                    interval: Duration::from_secs(1),
-                },
-                observed: RwLock::new(None),
-                parse_failures: Default::default(),
-            })
-        };
         // Polls twice, since the second poll must not change anything.
-        let poll = async |bal: &Arc<BalanceState>, seen: &mut Option<SeenMessages>| {
+        let poll = async |bal: &Arc<BalanceState>, seen: &mut SeenMessages| {
             poll_sms(&url, false, seen, Some(bal)).await.unwrap();
             poll_sms(&url, false, seen, Some(bal)).await.unwrap();
-            let observed = bal.observed.read().await;
-            let value = observed.as_ref().map(|(b, _)| b.value);
-            let failures = bal
-                .parse_failures
-                .load(std::sync::atomic::Ordering::Relaxed);
-            (value, failures)
+            balance_and_failures(bal).await
         };
         let set = |messages: &[(i32, &str)]| {
             *inbox.lock().unwrap() = messages.iter().map(|(i, text)| sms(*i, text)).collect();
         };
 
-        let (bal, mut seen) = (state(), None);
+        let (bal, mut seen) = (balance_state(), SeenMessages::default());
         set(&[(1, "bad")]);
         assert_eq!(poll(&bal, &mut seen).await, (None, 1));
         set(&[(2, "£5"), (1, "bad")]);
@@ -1620,7 +1706,10 @@ mod tests {
 
         // After a restart, only what is newer than the balance counts.
         set(&[(5, "bad"), (4, "£4"), (3, "bad")]);
-        assert_eq!(poll(&state(), &mut None).await, (Some(4.0), 1));
+        assert_eq!(
+            poll(&balance_state(), &mut SeenMessages::default()).await,
+            (Some(4.0), 1)
+        );
     }
 
     #[test]

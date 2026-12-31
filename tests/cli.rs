@@ -55,7 +55,14 @@ fn send_exit_codes() {
     let unconfirmed = r#"{"status": "unconfirmed", "message": "unknown"}"#;
     for (reply, code) in [
         (Some(("200 OK", sent)), 0),
-        (Some(("502 Bad Gateway", "modem failed")), 1),
+        (
+            Some(("502 Bad Gateway", "Failed to send SMS: no signal")),
+            1,
+        ),
+        (Some(("429 Too Many Requests", "Rate limit exceeded")), 1),
+        // Not from smser but from a proxy, maybe after the SMS was sent.
+        (Some(("502 Bad Gateway", "")), 3),
+        (Some(("504 Gateway Timeout", "timeout")), 3),
         (Some(("200 OK", unconfirmed)), 3),
         (None, 3),
     ] {
@@ -123,5 +130,62 @@ fn configuration_exit_codes() {
     ] {
         let output = smser(&[&from, flags].concat());
         assert_eq!(output.status.code(), Some(2), "{flags:?}");
+    }
+}
+
+/// Starts a server and returns its output up to when it listens, and the
+/// `/flags` page as HTML and JSON.
+#[cfg(feature = "server")]
+fn startup_and_flags(log_sensitive: &str) -> [String; 3] {
+    use std::io::{BufRead, BufReader};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_smser"))
+        .args(["--modem-url", NOWHERE, "serve", "--port", "0"])
+        .args(["--balance-from", "1", "--balance-pattern", "(.)"])
+        .args(["--balance-request-to", "2"])
+        .args(["--balance-request-text", "SENTINEL"])
+        .args(["--log-sensitive", log_sensitive])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut startup = String::new();
+    let mut port = None;
+    // Keep the pipe open, or the server cannot log any more.
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    while port.is_none() {
+        let mut line = String::new();
+        assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "{startup}");
+        startup += &line;
+        port = line
+            .trim_end()
+            .strip_prefix("listening on 0.0.0.0:")
+            .map(String::from);
+    }
+    let get = |path: &str| {
+        let address = format!("127.0.0.1:{}", port.as_ref().unwrap());
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("--balance-request-text"), "{reply}");
+        reply
+    };
+    let (html, json) = (get("/flags"), get("/flags?format=json"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    [startup, html, json]
+}
+
+#[test]
+#[cfg(feature = "server")]
+fn balance_request_text_is_sensitive() {
+    for output in startup_and_flags("false") {
+        assert!(!output.contains("SENTINEL"), "{output}");
+    }
+    for output in startup_and_flags("true") {
+        assert!(output.contains("SENTINEL"), "{output}");
     }
 }
