@@ -1943,16 +1943,8 @@ mod tests {
     #[cfg(feature = "alertmanager")]
     async fn test_sending_routes() {
         let (modem_url, _) = FakeModem::start(&["sent"]).await;
-        let limits = ["app:1:9", "alertmanager:1:9", "alertmanager:ops:1:9"].map(|limit| {
-            let mut parts = limit.rsplitn(3, ':');
-            let daily = parts.next().unwrap().parse().unwrap();
-            let hourly = parts.next().unwrap().parse().unwrap();
-            crate::metrics::ClientLimit {
-                name: parts.next().unwrap().to_string(),
-                hourly_limit: hourly,
-                daily_limit: daily,
-            }
-        });
+        let limits = ["app:1:9", "alertmanager:1:9", "alertmanager:ops:1:9"]
+            .map(|limit| crate::metrics::ClientLimit::parse(limit).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = tokio::sync::oneshot::channel();
