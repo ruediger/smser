@@ -127,7 +127,7 @@ pub async fn start_server(
 ) {
     // Install default crypto provider for rustls 0.23+
     #[cfg(feature = "server")]
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
 
@@ -2499,6 +2499,25 @@ mod tests {
         assert!(response.status().is_success());
         let body = response.text().await.expect("Failed to get response body");
         assert!(body.contains("smser Gateway"));
+
+        // Clients that can do it get a post-quantum key exchange.
+        let cert = cert.cert.der().clone();
+        let group = tokio::task::spawn_blocking(move || {
+            use rustls::{ClientConfig, ClientConnection, RootCertStore};
+            let mut roots = RootCertStore::empty();
+            roots.add(cert).unwrap();
+            let config = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = "localhost".try_into().unwrap();
+            let mut tls = ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            while tls.is_handshaking() {
+                tls.complete_io(&mut socket).unwrap();
+            }
+            tls.negotiated_key_exchange_group().unwrap().name()
+        });
+        assert_eq!(group.await.unwrap(), rustls::NamedGroup::X25519MLKEM768);
 
         // Clean up
         tx.send(()).unwrap();

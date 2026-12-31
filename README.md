@@ -51,7 +51,7 @@ To build for a Raspberry Pi 5 (running 64-bit OS) from an x86_64 host:
     ```bash
     cargo build --release --target aarch64-unknown-linux-gnu
     ```
-    *Note: The project uses `ring` for cryptography to avoid GLIBC version mismatches often found with other libraries when cross-compiling.*
+    *Note: The server uses `aws-lc-rs` for TLS, for its post-quantum key exchange (X25519MLKEM768). Its C code needs a C cross-compiler for the target. The binary may need a newer glibc than the Pi has; [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) avoids both problems, for example with `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36`.*
 
 3.  Deploy to the Pi:
     ```bash
