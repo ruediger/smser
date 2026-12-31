@@ -276,7 +276,9 @@ discovered at the moment it is needed.
 Prepaid providers often report the balance only over SMS, and running out of
 credit kills the alerting path *silently* — the webhook is still accepted and
 smser still returns success. See the `--balance-*` flags; omitting
-`--balance-request-to` gives passive operation, which costs nothing.
+`--balance-request-to` gives passive operation, which costs nothing. After a
+restart, the next request waits until the last reply in the inbox is
+`--balance-interval-days` old, so restarts do not cost extra messages.
 
 > **The balance timestamp is the reply's own date, with up to an hour of skew.**
 >
