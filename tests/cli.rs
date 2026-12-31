@@ -5,15 +5,26 @@ use std::net::TcpListener;
 use std::process::{Command, Output};
 
 const SEND: &[&str] = &["send", "-t", "+447700900123", "-m", "hi"];
+/// How the server says that an SMS was certainly not sent.
+const MARKED_502: &str = "502 Bad Gateway\r\nx-smser-result: not-sent";
+/// Looks like the server's own error, but is not.
+const PROXY_ERROR: &str = "Failed to send response from upstream";
 /// Nothing listens here.
 const NOWHERE: &str = "http://127.0.0.1:1";
 
-fn smser(args: &[&str]) -> Output {
+/// The binary without any settings from the caller's environment.
+fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_smser"));
-    for name in ["SMSER_MODEM_URL", "SMSER_REMOTE_URL", "SMSER_POLL_INTERVAL"] {
-        command.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("SMSER_") || name == "RUST_LOG" {
+            command.env_remove(name);
+        }
     }
-    command.args(args).output().unwrap()
+    command
+}
+
+fn smser(args: &[&str]) -> Output {
+    command().args(args).output().unwrap()
 }
 
 fn remote(url: &str, args: &[&str]) -> (i32, String) {
@@ -55,14 +66,13 @@ fn send_exit_codes() {
     let unconfirmed = r#"{"status": "unconfirmed", "message": "unknown"}"#;
     for (reply, code) in [
         (Some(("200 OK", sent)), 0),
-        (
-            Some(("502 Bad Gateway", "Failed to send SMS: no signal")),
-            1,
-        ),
+        (Some((MARKED_502, "Failed to send SMS: no signal")), 1),
         (Some(("429 Too Many Requests", "Rate limit exceeded")), 1),
         // Not from smser but from a proxy, maybe after the SMS was sent.
         (Some(("502 Bad Gateway", "")), 3),
-        (Some(("504 Gateway Timeout", "timeout")), 3),
+        (Some(("502 Bad Gateway", PROXY_ERROR)), 3),
+        (Some(("503 Service Unavailable", PROXY_ERROR)), 3),
+        (Some(("504 Gateway Timeout", PROXY_ERROR)), 3),
         (Some(("200 OK", unconfirmed)), 3),
         (None, 3),
     ] {
@@ -138,7 +148,7 @@ fn configuration_exit_codes() {
 #[cfg(feature = "server")]
 fn startup_and_flags(log_sensitive: &str) -> [String; 3] {
     use std::io::{BufRead, BufReader};
-    let mut child = Command::new(env!("CARGO_BIN_EXE_smser"))
+    let mut child = command()
         .args(["--modem-url", NOWHERE, "serve", "--port", "0"])
         .args(["--balance-from", "1", "--balance-pattern", "(.)"])
         .args(["--balance-request-to", "2"])

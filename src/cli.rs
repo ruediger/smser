@@ -4,7 +4,7 @@ use crate::metrics::{
 };
 #[cfg(feature = "modem")]
 use crate::modem;
-use crate::types::{BoxType, SmsMessage, SortType};
+use crate::types::{BoxType, RESULT_HEADER, RESULT_NOT_SENT, SmsMessage, SortType};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json;
 #[cfg(feature = "server")]
@@ -344,10 +344,15 @@ async fn send_remote(
         Err(e) => return Ok(RemoteSend::Unconfirmed(e.to_string())),
     };
     let status = res.status();
+    let marked = res
+        .headers()
+        .get(RESULT_HEADER)
+        .is_some_and(|value| value == RESULT_NOT_SENT);
     let body = res.text().await.unwrap_or_default();
     // A proxy in between can fail or time out after the server got the request.
-    // Its error says nothing about the SMS, unlike one from smser.
-    if matches!(status.as_u16(), 502..=504) && !body.starts_with("Failed to send") {
+    // Its error says nothing about the SMS. smser uses 502 as well, but marks it,
+    // and never 503 or 504.
+    if matches!(status.as_u16(), 503 | 504) || status.as_u16() == 502 && !marked {
         return Ok(RemoteSend::Unconfirmed(format!("{} - {}", status, body)));
     }
     if !status.is_success() {
@@ -989,9 +994,12 @@ mod tests {
             send_remote_against("200 OK", unconfirmed).await,
             Ok(RemoteSend::Unconfirmed("no result".to_string()))
         );
-        let err = send_remote_against("502 Bad Gateway", "Failed to send SMS: x")
-            .await
-            .unwrap_err();
+        let err = send_remote_against(
+            "502 Bad Gateway\r\nx-smser-result: not-sent",
+            "Failed to send SMS: x",
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.contains("502") && err.contains("Failed to send SMS: x"),
             "{err}"

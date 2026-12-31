@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use strum_macros::{Display, EnumString};
 
+/// Response header with which the server states that an SMS was certainly not
+/// sent. Tells its errors from those of a proxy, which may lose the reply to a
+/// request that did send one.
+pub const RESULT_HEADER: &str = "x-smser-result";
+pub const RESULT_NOT_SENT: &str = "not-sent";
+
 #[derive(
     Clone, Debug, PartialEq, Serialize_repr, Deserialize_repr, Display, ValueEnum, EnumString,
 )]

@@ -114,7 +114,9 @@ While a server is running, send through it with `--remote-url`, not directly to 
 | 0 | Success |
 | 1 | Failure. For `send`, the message did not go out |
 | 2 | Invalid flags or configuration |
-| 3 | Unconfirmed: the message may have been sent. Never retry this automatically, it could arrive twice. Also used for a 502, 503 or 504 that comes from a proxy instead of `smser` |
+| 3 | Unconfirmed: the message may have been sent. Never retry this automatically, it could arrive twice. Also used for a 502, 503 or 504 from a proxy in front of the server |
+
+With `--remote-url`, a 502 means failure only if it carries the header `x-smser-result: not-sent`. Older servers do not send that header, so upgrade the server too, or their send failures exit with 3 instead of 1.
 
 **Start the Server:**
 ```bash
@@ -128,7 +130,7 @@ When running in server mode (`smser serve`), the following endpoints are availab
 *   **`POST /send-sms`**: Send a message.
     *   Body: `{"to": "+123...", "message": "Content"}`
     *   Returns 200 with `"status": "success"` if the modem reported the message as sent, or `"status": "unconfirmed"` if it is not known whether the message was sent. Do not retry an unconfirmed message automatically: it may have been sent.
-    *   Returns 400 for an empty number or message, 429 over the rate limit, and 5xx if the message was not sent.
+    *   Returns 400 for an empty number or message, 429 over the rate limit, and 5xx if the message was not sent. All of these carry the header `x-smser-result: not-sent`. A 5xx without it comes from a proxy, and the message may have been sent.
 *   **`GET /get-sms`**: Retrieve messages.
     *   Params: `count` (default 20), `box_type` (default LocalInbox).
 *   **`GET /metrics`**: Prometheus metrics endpoint.

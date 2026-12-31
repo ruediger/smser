@@ -3,6 +3,7 @@ use crate::alertmanager::{self, AlertManagerWebhook};
 use crate::buildinfo;
 use crate::metrics::RateLimiter;
 use crate::modem::{self, BoxType, Error as ModemError, SendOutcome, SendPolicy, SortType}; // Import modem module and alias Error
+use crate::types::{RESULT_HEADER, RESULT_NOT_SENT};
 #[cfg(feature = "alertmanager")]
 use axum::extract::Path;
 use axum::http::StatusCode; // For HTTP status codes
@@ -1077,10 +1078,17 @@ fn send_error_status(e: &ModemError) -> StatusCode {
     }
 }
 
+/// An error reply that marks the SMS as certainly not sent, see [`RESULT_HEADER`].
+type NotSent = (StatusCode, [(&'static str, &'static str); 1], String);
+
+fn not_sent(status: StatusCode, message: String) -> NotSent {
+    (status, [(RESULT_HEADER, RESULT_NOT_SENT)], message)
+}
+
 async fn send_sms_handler(
     State(state): State<AppState>,
     Json(payload): Json<SendSmsRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, NotSent> {
     counter!("smser_http_requests_total", "endpoint" => "/send-sms").increment(1);
 
     if state.log_sensitive {
@@ -1097,7 +1105,7 @@ async fn send_sms_handler(
 
     // Before the rate limit, so that a useless request costs no quota.
     if payload.to.trim().is_empty() || payload.message.trim().is_empty() {
-        return Err((
+        return Err(not_sent(
             StatusCode::BAD_REQUEST,
             "\"to\" and \"message\" must not be empty".to_string(),
         ));
@@ -1109,7 +1117,7 @@ async fn send_sms_handler(
         .check_and_increment(payload.client.as_deref())
     {
         error!("Rate limit exceeded: {}", e);
-        return Err((
+        return Err(not_sent(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Rate limit exceeded: {}", e),
         ));
@@ -1144,7 +1152,7 @@ async fn send_sms_handler(
         Err(e) => {
             error!("Error sending SMS: {}", e);
             let status = send_error_status(&e);
-            Err((status, format!("Failed to send SMS: {}", e)))
+            Err(not_sent(status, format!("Failed to send SMS: {}", e)))
         }
     }
 }
@@ -1153,7 +1161,7 @@ async fn send_sms_handler(
 async fn alertmanager_handler(
     State(state): State<AppState>,
     Json(payload): Json<AlertManagerWebhook>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, NotSent> {
     counter!("smser_http_requests_total", "endpoint" => "/alertmanager").increment(1);
 
     info!(
@@ -1165,7 +1173,7 @@ async fn alertmanager_handler(
         Some(phone) => phone,
         None => {
             error!("Alert Manager webhook received but no alert_phone_number configured");
-            return Err((
+            return Err(not_sent(
                 StatusCode::BAD_REQUEST,
                 "Alert phone number not configured".to_string(),
             ));
@@ -1177,7 +1185,7 @@ async fn alertmanager_handler(
     // Check rate limit (use "alertmanager" as client name for per-client limits)
     if let Err(e) = state.rate_limiter.check_and_increment(Some("alertmanager")) {
         error!("Rate limit exceeded for alert SMS: {}", e);
-        return Err((
+        return Err(not_sent(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Rate limit exceeded: {}", e),
         ));
@@ -1198,7 +1206,7 @@ async fn alertmanager_handler(
         Err(e) => {
             error!("Error sending alert SMS: {}", e);
             let status = send_error_status(&e);
-            Err((status, format!("Failed to send alert SMS: {}", e)))
+            Err(not_sent(status, format!("Failed to send alert SMS: {}", e)))
         }
     }
 }
@@ -1208,7 +1216,7 @@ async fn alertmanager_named_handler(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(payload): Json<AlertManagerWebhook>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, NotSent> {
     counter!("smser_http_requests_total", "endpoint" => "/alertmanager", "receiver" => name.clone())
         .increment(1);
 
@@ -1224,7 +1232,7 @@ async fn alertmanager_named_handler(
                 "Alert Manager webhook received for unknown receiver '{}'",
                 name
             );
-            return Err((
+            return Err(not_sent(
                 StatusCode::NOT_FOUND,
                 format!("Unknown alert receiver '{}'", name),
             ));
@@ -1240,7 +1248,7 @@ async fn alertmanager_named_handler(
             "Rate limit exceeded for alert SMS (receiver '{}'): {}",
             name, e
         );
-        return Err((
+        return Err(not_sent(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Rate limit exceeded: {}", e),
         ));
@@ -1264,7 +1272,7 @@ async fn alertmanager_named_handler(
         Err(e) => {
             error!("Error sending alert SMS (receiver '{}'): {}", name, e);
             let status = send_error_status(&e);
-            Err((status, format!("Failed to send alert SMS: {}", e)))
+            Err(not_sent(status, format!("Failed to send alert SMS: {}", e)))
         }
     }
 }
@@ -1958,6 +1966,46 @@ mod tests {
         }
         tx.send(()).unwrap(); // New, send shutdown signal
         server_handle.await.unwrap(); // Wait for server to shut down cleanly. // New
+    }
+
+    #[tokio::test]
+    async fn test_errors_are_marked_as_not_sent() {
+        let (modem_url, _) = FakeModem::start(&["rejected"]).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/send-sms", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let config = ServerConfig {
+            modem_url,
+            prometheus_handle: setup_metrics(),
+            rate_limiter: RateLimiter::new(1, 1, vec![]),
+            #[cfg(feature = "alertmanager")]
+            alert_phone_number: None,
+            #[cfg(feature = "alertmanager")]
+            alert_receivers: HashMap::new(),
+            tls_cert: None,
+            tls_key: None,
+            http_redirect_port: None,
+            redirect_host: None,
+            log_sensitive: true,
+            poll_interval: 0,
+            balance: None,
+            flags: Vec::new(),
+        };
+        let server = tokio::spawn(start_server(listener, rx, config));
+        // The listener is bound already, so requests wait until it serves.
+        for (message, status) in [
+            ("", StatusCode::BAD_REQUEST),
+            ("hi", StatusCode::BAD_GATEWAY),
+            ("hi", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let payload = serde_json::json!({"to": TO, "message": message});
+            let request = Client::new().post(&url).json(&payload);
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[RESULT_HEADER], RESULT_NOT_SENT);
+        }
+        tx.send(()).unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
