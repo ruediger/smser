@@ -457,7 +457,8 @@ pub async fn run() -> ExitCode {
                         return ExitCode::SUCCESS;
                     }
                     let policy = modem::SendPolicy::default();
-                    match modem::send_sms_confirmed(&args.modem_url, &to, &message, &policy)
+                    match modem::Modem::new(&args.modem_url)
+                        .send_sms_confirmed(&to, &message, &policy)
                         .await
                         .result
                     {
@@ -519,14 +520,6 @@ pub async fn run() -> ExitCode {
             } else {
                 #[cfg(feature = "modem")]
                 {
-                    let (session_id, token) = match modem::get_session_info(&args.modem_url).await {
-                        Ok((s, t)) => (s, t),
-                        Err(e) => {
-                            eprintln!("Error getting session info: {}", e);
-                            return EXIT_FAILURE.into();
-                        }
-                    };
-
                     let params = modem::SmsListParams {
                         page_index: 1,
                         box_type,
@@ -536,7 +529,7 @@ pub async fn run() -> ExitCode {
                         unread_preferred,
                     };
 
-                    match modem::get_sms_list(&args.modem_url, &session_id, &token, params).await {
+                    match modem::Modem::new(&args.modem_url).sms_list(params).await {
                         Ok(response) => response.messages.message,
                         Err(e) => {
                             eprintln!("Error receiving SMS: {}", e);
@@ -711,8 +704,6 @@ pub async fn run() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "modem")]
-    use crate::modem;
 
     #[test]
     #[cfg(feature = "modem")]
@@ -1004,64 +995,6 @@ mod tests {
             err.contains("502") && err.contains("Failed to send SMS: x"),
             "{err}"
         );
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "modem")]
-    async fn test_get_session_info_error() {
-        let result = modem::get_session_info("http://nonexistent.com").await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "modem")]
-    async fn test_send_sms_dry_run() {
-        let result = modem::send_sms(
-            "http://nonexistent.com",
-            "dummy_session_id",
-            "dummy_token",
-            "+12 34 567 890",
-            "Test message",
-            true,
-        )
-        .await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "modem")]
-    async fn test_send_sms_error() {
-        let result = modem::send_sms(
-            "http://nonexistent.com",
-            "dummy_session_id",
-            "dummy_token",
-            "+1234567890",
-            "Test message",
-            false,
-        )
-        .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "modem")]
-    async fn test_get_sms_list_error() {
-        let params = modem::SmsListParams {
-            page_index: 1,
-            box_type: BoxType::LocalInbox,
-            sort_type: SortType::Date,
-            read_count: 20,
-            ascending: false,
-            unread_preferred: false,
-        };
-        let result = modem::get_sms_list(
-            "http://nonexistent.com",
-            "dummy_session_id",
-            "dummy_token",
-            params,
-        )
-        .await;
-        assert!(result.is_err());
     }
 
     #[test]

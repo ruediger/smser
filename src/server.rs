@@ -2,7 +2,7 @@
 use crate::alertmanager::{self, AlertManagerWebhook};
 use crate::buildinfo;
 use crate::metrics::RateLimiter;
-use crate::modem::{self, BoxType, Error as ModemError, SendOutcome, SendPolicy, SortType}; // Import modem module and alias Error
+use crate::modem::{self, BoxType, Error as ModemError, Modem, SendOutcome, SendPolicy, SortType}; // Import modem module and alias Error
 use crate::types::{RESULT_HEADER, RESULT_NOT_SENT};
 #[cfg(feature = "alertmanager")]
 use axum::extract::Path;
@@ -84,7 +84,7 @@ pub struct Flag {
 
 #[derive(Clone)]
 struct AppState {
-    modem_url: String,
+    modem: Modem,
     send_policy: SendPolicy,
     rate_limiter: RateLimiter,
     prometheus_handle: PrometheusHandle,
@@ -154,9 +154,10 @@ pub async fn start_server(
             parse_failures: std::sync::atomic::AtomicU64::new(0),
         })
     });
+    let modem = Modem::new(&config.modem_url);
     let send_policy = SendPolicy::default();
     let app_state = AppState {
-        modem_url: config.modem_url.clone(),
+        modem: modem.clone(),
         send_policy: send_policy.clone(),
         rate_limiter: config.rate_limiter,
         prometheus_handle: config.prometheus_handle,
@@ -198,7 +199,7 @@ pub async fn start_server(
 
     // Start SMS polling task if enabled
     if config.poll_interval > 0 {
-        let poll_modem_url = config.modem_url.clone();
+        let poll_modem = modem.clone();
         let poll_interval_secs = config.poll_interval;
         let log_sensitive = config.log_sensitive;
         let poll_balance = balance_state.clone();
@@ -218,7 +219,7 @@ pub async fn start_server(
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(next_delay_secs)) => {
                         info!("Polling for new SMS messages...");
-                        match poll_sms(&poll_modem_url, log_sensitive, &mut seen, poll_balance.as_ref()).await {
+                        match poll_sms(&poll_modem, log_sensitive, &mut seen, poll_balance.as_ref()).await {
                             Ok((count, logged)) => {
                                 consecutive_errors = 0;
                                 next_delay_secs = poll_interval_secs;
@@ -257,7 +258,7 @@ pub async fn start_server(
     // the modem stays honest, plus its own counter.
     if let Some(state) = balance_state.clone().filter(|s| s.config.is_active()) {
         {
-            let bal_modem_url = config.modem_url.clone();
+            let bal_modem = modem.clone();
             let bal_policy = send_policy.clone();
             let log_sensitive = config.log_sensitive;
             let mut bal_shutdown_rx = shutdown_rx.clone();
@@ -268,8 +269,7 @@ pub async fn start_server(
                 // Small initial delay so a restart loop cannot send repeatedly.
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 loop {
-                    match send_and_count(&bal_modem_url, &to, &cfg.request_text, &bal_policy).await
-                    {
+                    match send_and_count(&bal_modem, &to, &cfg.request_text, &bal_policy).await {
                         Ok(outcome) => {
                             match outcome {
                                 SendOutcome::Sent => {
@@ -311,14 +311,14 @@ pub async fn start_server(
     // silently stopped working is only discovered at the moment it is needed.
     // This is exactly how a PIN-locked SIM went unnoticed for eight days.
     {
-        let health_modem_url = config.modem_url.clone();
+        let health_modem = modem.clone();
         let health_state = modem_health.clone();
         let mut health_shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let interval = std::time::Duration::from_secs(MODEM_HEALTH_INTERVAL_SECS);
             let mut last_sim_ready: Option<bool> = None;
             loop {
-                match modem::get_modem_health(&health_modem_url).await {
+                match health_modem.health().await {
                     Ok(health) => {
                         crate::metrics::record_modem_health(Some(&health));
                         *health_state.write().await = Some(health.clone());
@@ -938,7 +938,7 @@ async fn status_handler(State(state): State<AppState>) -> Html<String> {
         } else {
             ""
         },
-        modem_url = html_escape(&state.modem_url),
+        modem_url = html_escape(state.modem.base_url()),
         modem_status = modem_status,
         balance_row = balance_row,
         tls_status = tls_status,
@@ -1042,12 +1042,12 @@ fn format_uptime(duration: std::time::Duration) -> String {
 /// Every path that sends goes through here, so `smser_sms_failed_total` covers
 /// anything that did not go out, whatever the reason.
 async fn send_and_count(
-    modem_url: &str,
+    modem: &Modem,
     to: &str,
     message: &str,
     policy: &SendPolicy,
 ) -> Result<SendOutcome, ModemError> {
-    let report = modem::send_sms_confirmed(modem_url, to, message, policy).await;
+    let report = modem.send_sms_confirmed(to, message, policy).await;
     match &report.result {
         Ok(SendOutcome::Sent) => {
             counter!("smser_sms_sent_total").increment(1);
@@ -1124,7 +1124,7 @@ async fn send_sms_handler(
     }
 
     match send_and_count(
-        &state.modem_url,
+        &state.modem,
         &payload.to,
         &payload.message,
         &state.send_policy,
@@ -1191,7 +1191,7 @@ async fn alertmanager_handler(
         ));
     }
 
-    match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
+    match send_and_count(&state.modem, to, &message, &state.send_policy).await {
         Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
         Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
@@ -1254,7 +1254,7 @@ async fn alertmanager_named_handler(
         ));
     }
 
-    match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
+    match send_and_count(&state.modem, to, &message, &state.send_policy).await {
         Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
         Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
@@ -1307,17 +1307,6 @@ async fn get_sms_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     counter!("smser_http_requests_total", "endpoint" => "/get-sms").increment(1);
 
-    let (session_id, token) = match modem::get_session_info(&state.modem_url).await {
-        Ok((s, t)) => (s, t),
-        Err(e) => {
-            error!("Error getting session info: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get session info: {}", e),
-            ));
-        }
-    };
-
     let sms_params = modem::SmsListParams {
         page_index: 1,
         box_type: params.box_type,
@@ -1327,7 +1316,7 @@ async fn get_sms_handler(
         unread_preferred: params.unread_preferred,
     };
 
-    match modem::get_sms_list(&state.modem_url, &session_id, &token, sms_params).await {
+    match state.modem.sms_list(sms_params).await {
         Ok(response) => Ok(Json(
             serde_json::json!({"status": "success", "messages": response.messages.message}),
         )),
@@ -1368,10 +1357,9 @@ struct SeenMessages {
 
 /// Reads one page of the inbox, newest messages first.
 async fn read_inbox_page(
-    modem_url: &str,
+    modem: &Modem,
     page_index: i32,
 ) -> Result<Vec<modem::SmsMessage>, ModemError> {
-    let (session_id, token) = modem::get_session_info(modem_url).await?;
     let params = modem::SmsListParams {
         page_index,
         box_type: BoxType::LocalInbox,
@@ -1380,17 +1368,17 @@ async fn read_inbox_page(
         ascending: false,
         unread_preferred: true,
     };
-    let page = modem::get_sms_list(modem_url, &session_id, &token, params).await?;
+    let page = modem.sms_list(params).await?;
     Ok(page.messages.message)
 }
 
 /// Reads the whole inbox, page by page. If a page fails, returns the messages
 /// before it together with the error.
-async fn read_inbox(modem_url: &str) -> (Vec<modem::SmsMessage>, Result<(), ModemError>) {
+async fn read_inbox(modem: &Modem) -> (Vec<modem::SmsMessage>, Result<(), ModemError>) {
     let mut keys = HashSet::new();
     let mut messages = Vec::new();
     for page_index in 1..=POLL_MAX_PAGES {
-        let page = match read_inbox_page(modem_url, page_index).await {
+        let page = match read_inbox_page(modem, page_index).await {
             Ok(page) => page,
             Err(e) => return (messages, Err(e)),
         };
@@ -1411,12 +1399,12 @@ async fn read_inbox(modem_url: &str) -> (Vec<modem::SmsMessage>, Result<(), Mode
 /// with before the error is returned, so that one bad old message cannot hide
 /// the new ones.
 async fn poll_sms(
-    modem_url: &str,
+    modem: &Modem,
     log_sensitive: bool,
     seen: &mut SeenMessages,
     balance: Option<&Arc<BalanceState>>,
 ) -> Result<(usize, usize), ModemError> {
-    let (messages, scan) = read_inbox(modem_url).await;
+    let (messages, scan) = read_inbox(modem).await;
     let is_new = |msg: &modem::SmsMessage| !seen.keys.contains(&message_key(msg));
 
     let mut logged_count = 0usize;
@@ -1504,25 +1492,33 @@ mod tests {
         let unconfirmed = value("smser_sms_unconfirmed_total");
 
         let (url, _) = FakeModem::start(&["failed", "sent"]).await;
-        assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
+        assert!(
+            send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
+                .await
+                .is_ok()
+        );
         assert_eq!(value("smser_sms_retries_total"), retries + 1);
 
         // The retry counts even though the sequence then breaks off.
         let (url, _) = FakeModem::start(&["failed", "failed", "no session"]).await;
         assert!(
-            send_and_count(&url, TO, "hi", &fast_policy())
+            send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
                 .await
                 .is_err()
         );
         assert_eq!(value("smser_sms_retries_total"), retries + 2);
 
         let (url, _) = FakeModem::start(&["pending"]).await;
-        assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
+        assert!(
+            send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
+                .await
+                .is_ok()
+        );
         assert_eq!(value("smser_sms_unconfirmed_total"), unconfirmed + 1);
 
         let (url, _) = FakeModem::start(&["failed"]).await;
         let failed = value("smser_sms_failed_total");
-        let err = send_and_count(&url, TO, "hi", &fast_policy())
+        let err = send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
             .await
             .unwrap_err();
         assert!(value("smser_sms_failed_total") > failed);
@@ -1539,7 +1535,7 @@ mod tests {
 
     /// A modem with only an inbox: index, date and content, newest first. A page
     /// with a message `broken` cannot be read.
-    async fn inbox_modem() -> (String, Inbox) {
+    async fn inbox_modem() -> (Modem, Inbox) {
         async fn list(State(inbox): State<Inbox>, body: String) -> String {
             let number = |tag: &str| -> usize {
                 let rest = body.split(&format!("<{tag}>")).nth(1).unwrap();
@@ -1582,7 +1578,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (url, inbox)
+        (Modem::new(&url), inbox)
     }
 
     fn sms(index: i32, content: &str) -> (i32, String, String) {
@@ -1592,19 +1588,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_poll_reads_all_pages() {
-        let (url, inbox) = inbox_modem().await;
+        let (modem, inbox) = inbox_modem().await;
         let mut seen = SeenMessages::default();
         for size in [0, 19, 20, 45] {
             *inbox.lock().unwrap() = (0..size).rev().map(|i| sms(i, "hi")).collect();
-            let (count, _) = poll_sms(&url, false, &mut seen, None).await.unwrap();
+            let (count, _) = poll_sms(&modem, false, &mut seen, None).await.unwrap();
             assert_eq!(count, size as usize);
         }
         // Nothing new, then one with a lower index, as after a modem reset.
-        let (_, logged) = poll_sms(&url, false, &mut seen, None).await.unwrap();
+        let (_, logged) = poll_sms(&modem, false, &mut seen, None).await.unwrap();
         assert_eq!(logged, 0);
         let newest = (0, "2026-12-02 00:00:00".to_string(), "hi".to_string());
         inbox.lock().unwrap().insert(0, newest);
-        let result = poll_sms(&url, false, &mut seen, None).await.unwrap();
+        let result = poll_sms(&modem, false, &mut seen, None).await.unwrap();
         assert_eq!(result, (46, 1));
     }
 
@@ -1633,7 +1629,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_poll_uses_the_pages_before_a_broken_one() {
-        let (url, inbox) = inbox_modem().await;
+        let (modem, inbox) = inbox_modem().await;
         let bal = balance_state();
         let mut seen = SeenMessages::default();
         // Page one has a fresh balance and a newer malformed reply. Page two has
@@ -1651,7 +1647,7 @@ mod tests {
 
         *inbox.lock().unwrap() = messages("broken");
         for _ in 0..2 {
-            let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+            let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
             assert!(result.is_err());
             assert_eq!(balance_and_failures(&bal).await, (Some(5.0), 1));
             assert_eq!((seen.keys.len(), seen.scanned), (20, false));
@@ -1659,39 +1655,39 @@ mod tests {
 
         // Recovered: only page two is new, and its malformed reply is outdated.
         *inbox.lock().unwrap() = messages("£5");
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert_eq!(result.unwrap(), (25, 5));
         assert_eq!(balance_and_failures(&bal).await, (Some(5.0), 1));
 
         // It breaks again while a message arrives. Page two is not forgotten.
         *inbox.lock().unwrap() = messages("broken");
         inbox.lock().unwrap().insert(0, sms(25, "£4"));
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert!(result.is_err());
         assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
         assert_eq!((seen.keys.len(), seen.scanned), (26, true));
 
         // Not even page one: nothing changes.
         inbox.lock().unwrap()[0] = sms(25, "broken");
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert!(result.is_err());
         assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
         assert_eq!(seen.keys.len(), 26);
 
         *inbox.lock().unwrap() = messages("£5");
         inbox.lock().unwrap().insert(0, sms(25, "£4"));
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert_eq!(result.unwrap(), (26, 0));
         assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
     }
 
     #[tokio::test]
     async fn test_poll_counts_each_malformed_balance_reply_once() {
-        let (url, inbox) = inbox_modem().await;
+        let (modem, inbox) = inbox_modem().await;
         // Polls twice, since the second poll must not change anything.
         let poll = async |bal: &Arc<BalanceState>, seen: &mut SeenMessages| {
-            poll_sms(&url, false, seen, Some(bal)).await.unwrap();
-            poll_sms(&url, false, seen, Some(bal)).await.unwrap();
+            poll_sms(&modem, false, seen, Some(bal)).await.unwrap();
+            poll_sms(&modem, false, seen, Some(bal)).await.unwrap();
             balance_and_failures(bal).await
         };
         let set = |messages: &[(i32, &str)]| {

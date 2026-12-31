@@ -2,6 +2,7 @@ use quick_xml::de::from_str;
 use quick_xml::se::to_string;
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 
@@ -142,63 +143,6 @@ pub struct SmsListParams {
     pub unread_preferred: bool,
 }
 
-/// Fetches the SMS list from the modem.
-pub async fn get_sms_list(
-    modem_url: &str,
-    session_id: &str,
-    token: &str,
-    params: SmsListParams,
-) -> Result<SmsListResponse, Error> {
-    let client = HttpClient::builder()
-        .timeout(std::time::Duration::new(10, 0)) // 10 seconds
-        .build()?;
-    let url = format!("{}/api/sms/sms-list", modem_url);
-
-    let sms_list_request = SmsListRequest {
-        page_index: params.page_index,
-        read_count: params.read_count,
-        box_type: params.box_type,
-        sort_type: params.sort_type,
-        ascending: if params.ascending { 1 } else { 0 },
-        unread_preferred: if params.unread_preferred { 1 } else { 0 },
-    };
-
-    let xml_payload = to_string(&sms_list_request)?;
-
-    let cookie = format!("SessionID={}", session_id);
-
-    let response = client
-        .post(&url)
-        .header("Cookie", cookie)
-        .header("X-Requested-With", "XMLHttpRequest")
-        .header("__RequestVerificationToken", token)
-        .header("Content-Type", "text/xml")
-        .body(xml_payload)
-        .send()
-        .await?;
-
-    let response_text = from_modem_encoding(&response.bytes().await?);
-
-    match from_str::<SmsListResponse>(&response_text) {
-        Ok(sms_list_response) => Ok(sms_list_response),
-        Err(e) => {
-            let error_response: Result<ModemErrorResponse, _> = from_str(&response_text);
-            match error_response {
-                Ok(err) => Err(Error::ModemError {
-                    code: err.code,
-                    message: err.message,
-                }),
-                // The reply holds messages, so it must not end up in the error.
-                Err(_) => Err(Error::Other(format!(
-                    "Failed to get SMS list: unexpected reply of {} bytes: {}",
-                    response_text.len(),
-                    e
-                ))),
-            }
-        }
-    }
-}
-
 /// Encodes text the way the modem wants it: UTF-8, but with characters beyond
 /// U+FFFF, such as most emoji, as two surrogates of three bytes each (CESU-8).
 ///
@@ -280,125 +224,6 @@ pub struct SmsRequest {
     pub date: i32,
 }
 
-/// Fetches the session ID and token from the modem.
-pub async fn get_session_info(modem_url: &str) -> Result<(String, String), Error> {
-    let client = HttpClient::builder()
-        .timeout(std::time::Duration::new(10, 0)) // 10 seconds
-        .build()?;
-    let url = format!("{}/api/webserver/SesTokInfo", modem_url);
-    let response = client.get(&url).send().await?;
-    let response_text = response.text().await?;
-
-    let session_info: Result<SessionInfo, _> = from_str(&response_text);
-
-    match session_info {
-        Ok(info) => {
-            let session_id = info
-                .session_id
-                .strip_prefix("SessionID=")
-                .ok_or_else(|| {
-                    Error::SessionError("SesInfo did not start with 'SessionID='".to_string())
-                })?
-                .to_string();
-            Ok((session_id, info.token))
-        }
-        Err(_) => {
-            let error_response: Result<ModemErrorResponse, _> = from_str(&response_text);
-            match error_response {
-                Ok(err) => Err(Error::ModemError {
-                    code: err.code,
-                    message: err.message,
-                }),
-                // The reply may hold a session, so leave it out.
-                Err(_) => Err(Error::Other(format!(
-                    "Failed to get session info: unexpected reply of {} bytes",
-                    response_text.len()
-                ))),
-            }
-        }
-    }
-}
-
-/// Hands an SMS to the modem.
-///
-/// `Ok` only means the modem *accepted* the message. It sends asynchronously
-/// and may still fail; use [`send_sms_confirmed`] to find out.
-pub async fn send_sms(
-    modem_url: &str,
-    session_id: &str,
-    token: &str,
-    to: &str,
-    message: &str,
-    dry_run: bool,
-) -> Result<(), Error> {
-    let client = HttpClient::builder()
-        .timeout(std::time::Duration::new(10, 0)) // 10 seconds
-        .build()?;
-    let url = format!("{}/api/sms/send-sms", modem_url);
-
-    let to_clean: String = to.chars().filter(|c| !c.is_whitespace()).collect();
-
-    let sms_request = SmsRequest {
-        index: -1,
-        phones: Phones {
-            phone: vec![to_clean],
-        },
-        sca: "".to_string(),
-        content: message.to_string(),
-        // UTF-16 units, as in the modem's own web page. An E3372 ignores it:
-        // even with 1 it sends the whole message.
-        length: message.encode_utf16().count() as i32,
-        reserved: -1,
-        date: -1,
-    };
-
-    let xml_payload = to_string(&sms_request)?;
-
-    let cookie = format!("SessionID={}", session_id);
-
-    if dry_run {
-        Ok(())
-    } else {
-        let response = client
-            .post(&url)
-            .header("Cookie", cookie)
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("__RequestVerificationToken", token)
-            .header("Content-Type", "text/xml")
-            .body(to_modem_encoding(&xml_payload))
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() || e.is_builder() {
-                    Error::ReqwestError(e)
-                } else {
-                    Error::SubmissionUnknown(e.to_string())
-                }
-            })?;
-
-        let response_text = response
-            .text()
-            .await
-            .map_err(|e| Error::SubmissionUnknown(e.to_string()))?;
-
-        if response_text.contains("<response>OK</response>") {
-            Ok(())
-        } else {
-            let error_response: Result<ModemErrorResponse, _> = from_str(&response_text);
-            match error_response {
-                Ok(err) => Err(Error::ModemError {
-                    code: err.code,
-                    message: err.message,
-                }),
-                Err(_) => Err(Error::SubmissionUnknown(format!(
-                    "unexpected reply of {} bytes",
-                    response_text.len()
-                ))),
-            }
-        }
-    }
-}
-
 /// Result of the most recent send, from `/api/sms/send-status`.
 ///
 /// While sending, `Phone` holds the recipient. Afterwards the number moves to
@@ -451,29 +276,7 @@ fn same_number(a: &str, b: &str) -> bool {
     !a.is_empty() && a == tail(b)
 }
 
-async fn get_send_status(modem_url: &str, session_id: &str, to: &str) -> Result<SendStatus, Error> {
-    let client = HttpClient::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let text = client
-        .get(format!("{}/api/sms/send-status", modem_url))
-        .header("Cookie", format!("SessionID={}", session_id))
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    if let Ok(err) = from_str::<ModemErrorResponse>(&text) {
-        return Err(Error::ModemError {
-            code: err.code,
-            message: err.message,
-        });
-    }
-    let response: SendStatusResponse = from_str(&text)?;
-    Ok(response.status_for(to))
-}
-
-/// Timing for [`send_sms_confirmed`].
+/// Timing for [`Modem::send_sms_confirmed`].
 #[derive(Debug, Clone)]
 pub struct SendPolicy {
     /// Delay between status checks once the send is in progress. Checks are more
@@ -506,108 +309,12 @@ pub enum SendOutcome {
     Unconfirmed,
 }
 
-/// What came of [`send_sms_confirmed`].
+/// What came of [`Modem::send_sms_confirmed`].
 #[derive(Debug)]
 pub struct SendReport {
     /// How often the message was handed to the modem, whatever the result.
     pub attempts: u32,
     pub result: Result<SendOutcome, Error>,
-}
-
-/// The modem reports only the status of its latest send, so a send and its
-/// confirmation must not overlap with another one.
-///
-/// This covers one process only. Another program sending through the same modem
-/// at the same time, including a second `smser` without `--remote-url`, can
-/// cause a wrong result. The README tells users not to do that.
-static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Sends an SMS, waits for the modem to report the result, and retries if it
-/// failed.
-///
-/// Only a failure *reported by the modem* is retried. If the result is unknown
-/// the message may well have gone out, and retrying would send it twice.
-pub async fn send_sms_confirmed(
-    modem_url: &str,
-    to: &str,
-    message: &str,
-    policy: &SendPolicy,
-) -> SendReport {
-    let mut attempts = 0;
-    let result = send_with_retries(modem_url, to, message, policy, &mut attempts).await;
-    SendReport { attempts, result }
-}
-
-async fn send_with_retries(
-    modem_url: &str,
-    to: &str,
-    message: &str,
-    policy: &SendPolicy,
-    attempts: &mut u32,
-) -> Result<SendOutcome, Error> {
-    let mut retry_delays = policy.retry_delays.iter();
-    loop {
-        // The lock is released between attempts so others can send.
-        let status = {
-            let _guard = SEND_LOCK.lock().await;
-            let (session_id, token) = get_session_info(modem_url)
-                .await
-                .map_err(|e| Error::SessionUnavailable(Box::new(e)))?;
-            // An earlier send to this number that is still in progress, after we
-            // stopped waiting for it, would look like this one.
-            let idle = match get_send_status(modem_url, &session_id, to).await {
-                Ok(status) => status != SendStatus::Sending,
-                Err(e) => {
-                    warn!("Could not read SMS send status before sending: {}", e);
-                    false
-                }
-            };
-            *attempts += 1;
-            let submitted = match send_sms(modem_url, &session_id, &token, to, message, false).await
-            {
-                // The send status can still settle what became of it.
-                Err(e @ Error::SubmissionUnknown(_)) => {
-                    warn!("{}", e);
-                    Ok(())
-                }
-                other => other,
-            };
-            match submitted {
-                Ok(()) if idle => wait_for_result(modem_url, session_id, to, policy).await,
-                Ok(()) => None,
-                // An earlier attempt is known to have failed, so report that
-                // rather than a rejected request, which callers do not retry.
-                Err(e @ Error::ModemError { .. }) if *attempts > 1 => {
-                    warn!("Modem rejected the retry: {}", e);
-                    return Err(Error::SendFailed {
-                        attempts: *attempts,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        match status {
-            Some(SendResult::Sent) => return Ok(SendOutcome::Sent),
-            None => {
-                warn!("Modem did not report whether the SMS was sent; not retrying");
-                return Ok(SendOutcome::Unconfirmed);
-            }
-            Some(SendResult::Failed) => match retry_delays.next() {
-                Some(delay) => {
-                    warn!(
-                        "Modem failed to send the SMS (attempt {}), retrying in {:?}",
-                        attempts, delay
-                    );
-                    tokio::time::sleep(*delay).await;
-                }
-                None => {
-                    return Err(Error::SendFailed {
-                        attempts: *attempts,
-                    });
-                }
-            },
-        }
-    }
 }
 
 /// Delay between status checks until the send is seen in progress.
@@ -618,49 +325,6 @@ const START_POLL_INTERVAL: Duration = Duration::from_millis(100);
 enum SendResult {
     Sent,
     Failed,
-}
-
-/// Polls until the modem reports a result for this send. `None` means it never
-/// did, or that the result might be left over from an earlier send.
-///
-/// The modem keeps showing the previous result until it starts on the new
-/// message, and that may be for the same number. So a result only counts once
-/// this send was seen in progress. Recorded on an E3372 (firmware
-/// 22.200.05.00.00) in December 2026: the old result is replaced within 0.3 s.
-/// The message is then in progress for 3 s or more if it is sent, and for 6 to
-/// 41 s if there is no signal, but one of those failures took less than 0.5 s.
-/// Hence the fast polling at first.
-async fn wait_for_result(
-    modem_url: &str,
-    mut session_id: String,
-    to: &str,
-    policy: &SendPolicy,
-) -> Option<SendResult> {
-    let poll = async {
-        let mut seen_sending = false;
-        loop {
-            match get_send_status(modem_url, &session_id, to).await {
-                Ok(SendStatus::Sending) => seen_sending = true,
-                Ok(SendStatus::Sent) if seen_sending => return SendResult::Sent,
-                Ok(SendStatus::Failed) if seen_sending => return SendResult::Failed,
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("Could not read SMS send status: {}", e);
-                    // The session may have expired.
-                    if let Ok((fresh, _)) = get_session_info(modem_url).await {
-                        session_id = fresh;
-                    }
-                }
-            }
-            tokio::time::sleep(if seen_sending {
-                policy.poll_interval
-            } else {
-                policy.poll_interval.min(START_POLL_INTERVAL)
-            })
-            .await;
-        }
-    };
-    tokio::time::timeout(policy.poll_timeout, poll).await.ok()
 }
 
 /// SIM state reported by `/api/pin/status`. The modem uses a numeric code;
@@ -717,49 +381,436 @@ impl ModemHealth {
     }
 }
 
-/// Queries SIM and signal state. Requires a session, like every other
-/// authenticated endpoint on this modem.
-pub async fn get_modem_health(modem_url: &str) -> Result<ModemHealth, Error> {
-    let (session_id, token) = get_session_info(modem_url).await?;
+/// An open session, which every request but the first needs.
+struct Session {
+    id: String,
+    token: String,
+}
 
-    let client = HttpClient::builder()
-        .timeout(std::time::Duration::new(10, 0))
-        .build()?;
+impl Session {
+    fn cookie(&self) -> String {
+        format!("SessionID={}", self.id)
+    }
+}
 
-    let get = |path: &str| {
-        client
-            .get(format!("{}{}", modem_url, path))
-            .header("Cookie", format!("SessionID={}", session_id))
-            .header("__RequestVerificationToken", token.clone())
+fn post(client: &HttpClient, url: String, session: &Session) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .header("Cookie", session.cookie())
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("__RequestVerificationToken", &session.token)
+        .header("Content-Type", "text/xml")
+}
+
+/// A modem and the connections to it, which clones share.
+#[derive(Clone)]
+pub struct Modem {
+    url: String,
+    client: HttpClient,
+    /// Only for handing over an SMS. It opens a new connection each time. A
+    /// kept one may be closed by the modem just as it is used again, and then
+    /// it is not known whether the SMS was submitted.
+    send_client: HttpClient,
+    /// The modem reports only the status of its latest send, so a send and its
+    /// confirmation must not overlap with another one.
+    ///
+    /// This covers one process only. Another program sending through the same
+    /// modem at the same time, including a second `smser` without
+    /// `--remote-url`, can cause a wrong result. The README tells users not to
+    /// do that.
+    send_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Modem {
+    /// `url` is the base address, such as `http://192.168.8.1`.
+    pub fn new(url: &str) -> Self {
+        let builder = || HttpClient::builder().timeout(Duration::from_secs(10));
+        Self {
+            url: url.to_string(),
+            // An E3372 closes a connection that was idle for 10 s.
+            client: builder()
+                .pool_idle_timeout(Duration::from_secs(5))
+                .build()
+                .expect("Failed to set up the HTTP client"),
+            send_client: builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("Failed to set up the HTTP client"),
+            send_lock: Arc::default(),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.url
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.url, path)
+    }
+
+    /// Fetches the session ID and token from the modem.
+    async fn session(&self) -> Result<Session, Error> {
+        self.open_session()
+            .await
+            .map_err(|e| Error::SessionUnavailable(Box::new(e)))
+    }
+
+    async fn open_session(&self) -> Result<Session, Error> {
+        let response = self
+            .client
+            .get(self.url("/api/webserver/SesTokInfo"))
             .send()
-    };
+            .await?;
+        let response_text = response.text().await?;
 
-    let pin_text = get("/api/pin/status").await?.text().await?;
-    let pin: PinStatusResponse = from_str(&pin_text)
-        .map_err(|_| Error::Other("Unexpected /api/pin/status response".to_string()))?;
+        let session_info: Result<SessionInfo, _> = from_str(&response_text);
 
-    // Signal is secondary: a locked SIM has no signal, and reporting the SIM
-    // state is more useful than failing the whole probe.
-    let signal_bars = match get("/api/monitoring/status").await {
-        Ok(resp) => match resp.text().await {
-            Ok(text) => from_str::<MonitoringStatusResponse>(&text)
-                .ok()
-                .and_then(|s| s.signal_bars())
-                .unwrap_or(0),
+        match session_info {
+            Ok(info) => {
+                let session_id = info
+                    .session_id
+                    .strip_prefix("SessionID=")
+                    .ok_or_else(|| {
+                        Error::SessionError("SesInfo did not start with 'SessionID='".to_string())
+                    })?
+                    .to_string();
+                Ok(Session {
+                    id: session_id,
+                    token: info.token,
+                })
+            }
+            Err(_) => {
+                let error_response: Result<ModemErrorResponse, _> = from_str(&response_text);
+                match error_response {
+                    Ok(err) => Err(Error::ModemError {
+                        code: err.code,
+                        message: err.message,
+                    }),
+                    // The reply may hold a session, so leave it out.
+                    Err(_) => Err(Error::Other(format!(
+                        "unexpected reply of {} bytes",
+                        response_text.len()
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Fetches the SMS list from the modem.
+    pub async fn sms_list(&self, params: SmsListParams) -> Result<SmsListResponse, Error> {
+        let session = self.session().await?;
+
+        let sms_list_request = SmsListRequest {
+            page_index: params.page_index,
+            read_count: params.read_count,
+            box_type: params.box_type,
+            sort_type: params.sort_type,
+            ascending: if params.ascending { 1 } else { 0 },
+            unread_preferred: if params.unread_preferred { 1 } else { 0 },
+        };
+
+        let xml_payload = to_string(&sms_list_request)?;
+
+        let response = post(&self.client, self.url("/api/sms/sms-list"), &session)
+            .body(xml_payload)
+            .send()
+            .await?;
+
+        let response_text = from_modem_encoding(&response.bytes().await?);
+
+        match from_str::<SmsListResponse>(&response_text) {
+            Ok(sms_list_response) => Ok(sms_list_response),
+            Err(e) => {
+                let error_response: Result<ModemErrorResponse, _> = from_str(&response_text);
+                match error_response {
+                    Ok(err) => Err(Error::ModemError {
+                        code: err.code,
+                        message: err.message,
+                    }),
+                    // The reply holds messages, so it must not end up in the error.
+                    Err(_) => Err(Error::Other(format!(
+                        "Failed to get SMS list: unexpected reply of {} bytes: {}",
+                        response_text.len(),
+                        e
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Hands an SMS to the modem.
+    ///
+    /// `Ok` only means the modem *accepted* the message. It sends asynchronously
+    /// and may still fail; use [`Modem::send_sms_confirmed`] to find out.
+    async fn send_sms(&self, session: &Session, to: &str, message: &str) -> Result<(), Error> {
+        let to_clean: String = to.chars().filter(|c| !c.is_whitespace()).collect();
+
+        let sms_request = SmsRequest {
+            index: -1,
+            phones: Phones {
+                phone: vec![to_clean],
+            },
+            sca: "".to_string(),
+            content: message.to_string(),
+            // UTF-16 units, as in the modem's own web page. An E3372 ignores it:
+            // even with 1 it sends the whole message.
+            length: message.encode_utf16().count() as i32,
+            reserved: -1,
+            date: -1,
+        };
+
+        let xml_payload = to_string(&sms_request)?;
+
+        let response = post(&self.send_client, self.url("/api/sms/send-sms"), session)
+            .body(to_modem_encoding(&xml_payload))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() || e.is_builder() {
+                    Error::ReqwestError(e)
+                } else {
+                    Error::SubmissionUnknown(e.to_string())
+                }
+            })?;
+
+        let response_text = response
+            .text()
+            .await
+            .map_err(|e| Error::SubmissionUnknown(e.to_string()))?;
+
+        if response_text.contains("<response>OK</response>") {
+            Ok(())
+        } else {
+            let error_response: Result<ModemErrorResponse, _> = from_str(&response_text);
+            match error_response {
+                Ok(err) => Err(Error::ModemError {
+                    code: err.code,
+                    message: err.message,
+                }),
+                Err(_) => Err(Error::SubmissionUnknown(format!(
+                    "unexpected reply of {} bytes",
+                    response_text.len()
+                ))),
+            }
+        }
+    }
+
+    async fn send_status(&self, session: &Session, to: &str) -> Result<SendStatus, Error> {
+        let text = self
+            .client
+            .get(self.url("/api/sms/send-status"))
+            .timeout(Duration::from_secs(5))
+            .header("Cookie", session.cookie())
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        if let Ok(err) = from_str::<ModemErrorResponse>(&text) {
+            return Err(Error::ModemError {
+                code: err.code,
+                message: err.message,
+            });
+        }
+        let response: SendStatusResponse = from_str(&text)?;
+        Ok(response.status_for(to))
+    }
+
+    /// Sends an SMS, waits for the modem to report the result, and retries if it
+    /// failed.
+    ///
+    /// Only a failure *reported by the modem* is retried. If the result is unknown
+    /// the message may well have gone out, and retrying would send it twice.
+    pub async fn send_sms_confirmed(
+        &self,
+        to: &str,
+        message: &str,
+        policy: &SendPolicy,
+    ) -> SendReport {
+        let mut attempts = 0;
+        let result = self
+            .send_with_retries(to, message, policy, &mut attempts)
+            .await;
+        SendReport { attempts, result }
+    }
+
+    async fn send_with_retries(
+        &self,
+        to: &str,
+        message: &str,
+        policy: &SendPolicy,
+        attempts: &mut u32,
+    ) -> Result<SendOutcome, Error> {
+        let mut retry_delays = policy.retry_delays.iter();
+        loop {
+            // The lock is released between attempts so others can send.
+            let status = {
+                let _guard = self.send_lock.lock().await;
+                let session = self.session().await?;
+                // An earlier send to this number that is still in progress, after we
+                // stopped waiting for it, would look like this one.
+                let idle = match self.send_status(&session, to).await {
+                    Ok(status) => status != SendStatus::Sending,
+                    Err(e) => {
+                        warn!("Could not read SMS send status before sending: {}", e);
+                        false
+                    }
+                };
+                *attempts += 1;
+                let submitted = match self.send_sms(&session, to, message).await {
+                    // The send status can still settle what became of it.
+                    Err(e @ Error::SubmissionUnknown(_)) => {
+                        warn!("{}", e);
+                        Ok(())
+                    }
+                    other => other,
+                };
+                match submitted {
+                    Ok(()) if idle => self.wait_for_result(session, to, policy).await,
+                    Ok(()) => None,
+                    // An earlier attempt is known to have failed, so report that
+                    // rather than the rejection.
+                    Err(e @ Error::ModemError { .. }) if *attempts > 1 => {
+                        warn!("Modem rejected the retry: {}", e);
+                        return Err(Error::SendFailed {
+                            attempts: *attempts,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            match status {
+                Some(SendResult::Sent) => return Ok(SendOutcome::Sent),
+                None => {
+                    warn!("Modem did not report whether the SMS was sent; not retrying");
+                    return Ok(SendOutcome::Unconfirmed);
+                }
+                Some(SendResult::Failed) => match retry_delays.next() {
+                    Some(delay) => {
+                        warn!(
+                            "Modem failed to send the SMS (attempt {}), retrying in {:?}",
+                            attempts, delay
+                        );
+                        tokio::time::sleep(*delay).await;
+                    }
+                    None => {
+                        return Err(Error::SendFailed {
+                            attempts: *attempts,
+                        });
+                    }
+                },
+            }
+        }
+    }
+
+    /// Polls until the modem reports a result for this send. `None` means it never
+    /// did, or that the result might be left over from an earlier send.
+    ///
+    /// The modem keeps showing the previous result until it starts on the new
+    /// message, and that may be for the same number. So a result only counts once
+    /// this send was seen in progress. Recorded on an E3372 (firmware
+    /// 22.200.05.00.00) in December 2026: the old result is replaced within 0.3 s.
+    /// The message is then in progress for 3 s or more if it is sent, and for 6 to
+    /// 41 s if there is no signal, but one of those failures took less than 0.5 s.
+    /// Hence the fast polling at first.
+    async fn wait_for_result(
+        &self,
+        mut session: Session,
+        to: &str,
+        policy: &SendPolicy,
+    ) -> Option<SendResult> {
+        let poll = async {
+            let mut seen_sending = false;
+            loop {
+                match self.send_status(&session, to).await {
+                    Ok(SendStatus::Sending) => seen_sending = true,
+                    Ok(SendStatus::Sent) if seen_sending => return SendResult::Sent,
+                    Ok(SendStatus::Failed) if seen_sending => return SendResult::Failed,
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("Could not read SMS send status: {}", e);
+                        // The session may have expired.
+                        if let Ok(fresh) = self.session().await {
+                            session = fresh;
+                        }
+                    }
+                }
+                tokio::time::sleep(if seen_sending {
+                    policy.poll_interval
+                } else {
+                    policy.poll_interval.min(START_POLL_INTERVAL)
+                })
+                .await;
+            }
+        };
+        tokio::time::timeout(policy.poll_timeout, poll).await.ok()
+    }
+
+    /// Queries SIM and signal state. Requires a session, like every other
+    /// authenticated endpoint on this modem.
+    pub async fn health(&self) -> Result<ModemHealth, Error> {
+        let session = self.session().await?;
+
+        let get = |path: &str| {
+            self.client
+                .get(self.url(path))
+                .header("Cookie", session.cookie())
+                .header("__RequestVerificationToken", &session.token)
+                .send()
+        };
+
+        let pin_text = get("/api/pin/status").await?.text().await?;
+        let pin: PinStatusResponse = from_str(&pin_text)
+            .map_err(|_| Error::Other("Unexpected /api/pin/status response".to_string()))?;
+
+        // Signal is secondary: a locked SIM has no signal, and reporting the SIM
+        // state is more useful than failing the whole probe.
+        let signal_bars = match get("/api/monitoring/status").await {
+            Ok(resp) => match resp.text().await {
+                Ok(text) => from_str::<MonitoringStatusResponse>(&text)
+                    .ok()
+                    .and_then(|s| s.signal_bars())
+                    .unwrap_or(0),
+                Err(_) => 0,
+            },
             Err(_) => 0,
-        },
-        Err(_) => 0,
-    };
+        };
 
-    Ok(ModemHealth {
-        sim_state: pin.sim_state,
-        signal_bars,
-    })
+        Ok(ModemHealth {
+            sim_state: pin.sim_state,
+            signal_bars,
+        })
+    }
 }
 
 #[cfg(test)]
 mod health_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_unreachable_modem() {
+        // Nothing listens here.
+        let modem = Modem::new("http://127.0.0.1:1");
+        let params = SmsListParams {
+            page_index: 1,
+            box_type: BoxType::LocalInbox,
+            sort_type: SortType::Date,
+            read_count: 20,
+            ascending: false,
+            unread_preferred: false,
+        };
+        let report = modem
+            .send_sms_confirmed("+447700900123", "hi", &SendPolicy::default())
+            .await;
+        assert_eq!(report.attempts, 0);
+        for error in [
+            modem.sms_list(params).await.unwrap_err(),
+            modem.health().await.unwrap_err(),
+            report.result.unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::SessionUnavailable(_)), "{error}");
+        }
+    }
 
     #[test]
     fn test_modem_encoding() {
@@ -1060,7 +1111,9 @@ pub(crate) mod send_tests {
         script: &[&'static str],
     ) -> (Result<SendOutcome, Error>, u32) {
         let (url, modem) = FakeModem::start_after(shown, script).await;
-        let report = send_sms_confirmed(&url, TO, "hi", &fast_policy()).await;
+        let report = Modem::new(&url)
+            .send_sms_confirmed(TO, "hi", &fast_policy())
+            .await;
         assert_eq!(report.attempts as usize, modem.sends());
         (report.result, report.attempts)
     }
@@ -1100,7 +1153,7 @@ pub(crate) mod send_tests {
             retry_delays: vec![],
             ..SendPolicy::default()
         };
-        let report = send_sms_confirmed(&url, TO, "hi", &policy).await;
+        let report = Modem::new(&url).send_sms_confirmed(TO, "hi", &policy).await;
         assert!(matches!(
             report.result,
             Err(Error::SendFailed { attempts: 1 })
@@ -1159,15 +1212,67 @@ pub(crate) mod send_tests {
     #[tokio::test]
     async fn test_dropped_connection_is_not_a_definite_failure() {
         let url = raw_modem(None).await;
-        let result = send_sms(&url, "s", "t", TO, "hi", false).await;
+        let result = Modem::new(&url).send_sms(&session(), TO, "hi").await;
         assert!(
             matches!(result, Err(Error::SubmissionUnknown(_))),
             "{result:?}"
         );
 
         // Never connected, so nothing was submitted.
-        let result = send_sms("http://127.0.0.1:1", "s", "t", TO, "hi", false).await;
+        let result = Modem::new("http://127.0.0.1:1")
+            .send_sms(&session(), TO, "hi")
+            .await;
         assert!(matches!(result, Err(Error::ReqwestError(_))), "{result:?}");
+    }
+
+    fn session() -> Session {
+        Session {
+            id: "s".to_string(),
+            token: "t".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_only_reads_share_a_connection() {
+        use axum::extract::ConnectInfo;
+        use std::collections::HashSet;
+        use std::net::SocketAddr;
+        type Peers = Arc<Mutex<HashSet<SocketAddr>>>;
+
+        let (reads, sends) = (Peers::default(), Peers::default());
+        let app = Router::new()
+            .route(
+                "/api/webserver/SesTokInfo",
+                get(
+                    |State(p): State<Peers>, ConnectInfo(a): ConnectInfo<_>| async move {
+                        p.lock().unwrap().insert(a);
+                        "<response><SesInfo>SessionID=s</SesInfo><TokInfo>t</TokInfo></response>"
+                    },
+                )
+                .with_state(reads.clone()),
+            )
+            .route(
+                "/api/sms/send-sms",
+                post(
+                    |State(p): State<Peers>, ConnectInfo(a): ConnectInfo<_>| async move {
+                        p.lock().unwrap().insert(a);
+                        "<response>OK</response>"
+                    },
+                )
+                .with_state(sends.clone()),
+            )
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let modem = Modem::new(&format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        for _ in 0..3 {
+            let session = modem.clone().session().await.unwrap();
+            modem.send_sms(&session, TO, "hi").await.unwrap();
+        }
+        let (reads, sends) = (reads.lock().unwrap(), sends.lock().unwrap());
+        assert_eq!((reads.len(), sends.len()), (1, 3));
+        assert!(reads.is_disjoint(&sends));
     }
 
     #[tokio::test]
@@ -1182,9 +1287,12 @@ pub(crate) mod send_tests {
             unread_preferred: true,
         };
         for error in [
-            get_session_info(&url).await.unwrap_err(),
-            get_sms_list(&url, "s", "t", params).await.unwrap_err(),
-            send_sms(&url, "s", "t", TO, "hi", false).await.unwrap_err(),
+            Modem::new(&url).session().await.err().unwrap(),
+            Modem::new(&url).sms_list(params).await.unwrap_err(),
+            Modem::new(&url)
+                .send_sms(&session(), TO, "hi")
+                .await
+                .unwrap_err(),
         ] {
             let text = format!("{error} {error:?}");
             assert!(!text.contains("SECRET"), "{text}");
