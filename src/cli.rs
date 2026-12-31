@@ -4,7 +4,10 @@ use crate::metrics::{
 };
 #[cfg(feature = "modem")]
 use crate::modem;
-use crate::types::{BoxType, RESULT_HEADER, RESULT_NOT_SENT, SmsMessage, SortType};
+use crate::types::{
+    BoxType, GetSmsResponse, RESULT_HEADER, RESULT_NOT_SENT, ResponseStatus, SendSmsRequest,
+    SendSmsResponse, SmsMessage, SortType,
+};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json;
 #[cfg(feature = "server")]
@@ -333,7 +336,7 @@ enum RemoteSend {
 async fn send_remote(
     client: &reqwest::Client,
     url: &str,
-    payload: &serde_json::Value,
+    payload: &SendSmsRequest,
 ) -> Result<RemoteSend, String> {
     let res = match client.post(url).json(payload).send().await {
         Ok(res) => res,
@@ -361,17 +364,11 @@ async fn send_remote(
             status, body
         ));
     }
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-    if json["status"] == "success" {
-        return Ok(RemoteSend::Sent);
-    }
-    let detail = json["message"].as_str().unwrap_or(&body).to_string();
-    Ok(RemoteSend::Unconfirmed(detail))
-}
-
-#[derive(serde::Deserialize)]
-struct RemoteMessages {
-    messages: Vec<SmsMessage>,
+    Ok(match serde_json::from_str::<SendSmsResponse>(&body) {
+        Ok(reply) if reply.status == ResponseStatus::Success => RemoteSend::Sent,
+        Ok(reply) => RemoteSend::Unconfirmed(reply.message),
+        Err(_) => RemoteSend::Unconfirmed(body),
+    })
 }
 
 /// Reads messages through a remote `smser serve`.
@@ -394,7 +391,7 @@ async fn receive_remote(url: &str, params: &[(&str, String)]) -> Result<Vec<SmsM
         .text()
         .await
         .map_err(|e| format!("Failed to read the reply of the remote server: {}", e))?;
-    let reply: RemoteMessages = serde_json::from_str(&body)
+    let reply: GetSmsResponse = serde_json::from_str(&body)
         .map_err(|e| format!("Invalid response from remote server: {}", e))?;
     Ok(reply.messages)
 }
@@ -429,11 +426,11 @@ pub async fn run() -> ExitCode {
                 }
                 let http_client = reqwest::Client::new();
                 let url = format!("{}/send-sms", remote_url.trim_end_matches('/'));
-                let payload = serde_json::json!({
-                    "to": to,
-                    "message": message,
-                    "client": client
-                });
+                let payload = SendSmsRequest {
+                    to,
+                    message,
+                    client,
+                };
 
                 match send_remote(&http_client, &url, &payload).await {
                     Ok(RemoteSend::Sent) => println!("SMS sent successfully via remote server!"),
@@ -969,7 +966,11 @@ mod tests {
             }
             socket.write_all(response.as_bytes()).await.unwrap();
         });
-        let payload = serde_json::json!({"to": "+447700900123", "message": "hi"});
+        let payload = SendSmsRequest {
+            to: "+447700900123".to_string(),
+            message: "hi".to_string(),
+            client: None,
+        };
         send_remote(&reqwest::Client::new(), &url, &payload).await
     }
 
