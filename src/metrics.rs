@@ -18,23 +18,25 @@ pub struct ClientLimit {
 impl ClientLimit {
     /// Parse a client limit from "name:hourly:daily" format
     pub fn parse(s: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() != 3 {
+        // From the right, as names like "alertmanager:oncall" contain a colon.
+        let mut parts = s.rsplitn(3, ':');
+        let (Some(daily), Some(hourly), Some(name)) = (parts.next(), parts.next(), parts.next())
+        else {
             return Err(format!(
                 "Invalid client limit format '{}'. Expected 'name:hourly:daily'",
                 s
             ));
-        }
-        let name = parts[0].to_string();
+        };
+        let name = name.to_string();
         if name.is_empty() {
             return Err("Client name cannot be empty".to_string());
         }
-        let hourly_limit = parts[1]
+        let hourly_limit = hourly
             .parse()
-            .map_err(|_| format!("Invalid hourly limit '{}'", parts[1]))?;
-        let daily_limit = parts[2]
+            .map_err(|_| format!("Invalid hourly limit '{}'", hourly))?;
+        let daily_limit = daily
             .parse()
-            .map_err(|_| format!("Invalid daily limit '{}'", parts[2]))?;
+            .map_err(|_| format!("Invalid daily limit '{}'", daily))?;
         Ok(Self {
             name,
             hourly_limit,
@@ -514,6 +516,10 @@ mod tests {
         assert_eq!(cl.name, "myapp");
         assert_eq!(cl.hourly_limit, 5);
         assert_eq!(cl.daily_limit, 20);
+
+        let cl = ClientLimit::parse("alertmanager:oncall:10:100").unwrap();
+        assert_eq!(cl.name, "alertmanager:oncall");
+        assert_eq!((cl.hourly_limit, cl.daily_limit), (10, 100));
 
         assert!(ClientLimit::parse("invalid").is_err());
         assert!(ClientLimit::parse(":5:20").is_err());

@@ -2,8 +2,10 @@
 use crate::alertmanager::{self, AlertManagerWebhook};
 use crate::buildinfo;
 use crate::metrics::RateLimiter;
-use crate::modem::{self, BoxType, Error as ModemError, SendOutcome, SendPolicy, SortType}; // Import modem module and alias Error
-use crate::types::{RESULT_HEADER, RESULT_NOT_SENT};
+use crate::modem::{self, BoxType, Error as ModemError, Modem, SendOutcome, SendPolicy, SortType}; // Import modem module and alias Error
+use crate::types::{
+    GetSmsResponse, RESULT_HEADER, RESULT_NOT_SENT, ResponseStatus, SendSmsRequest, SendSmsResponse,
+};
 #[cfg(feature = "alertmanager")]
 use axum::extract::Path;
 use axum::http::StatusCode; // For HTTP status codes
@@ -34,17 +36,8 @@ use tracing::{error, info, warn};
 /// the same evening, cheap enough to be irrelevant: two local HTTP calls.
 const MODEM_HEALTH_INTERVAL_SECS: u64 = 300;
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct SendSmsRequest {
-    pub to: String,
-    pub message: String,
-    /// Optional client name for per-client rate limiting
-    #[serde(default)]
-    pub client: Option<String>,
-}
-
 pub struct ServerConfig {
-    pub modem_url: String,
+    pub modem: Modem,
     pub prometheus_handle: PrometheusHandle,
     pub rate_limiter: RateLimiter,
     #[cfg(feature = "alertmanager")]
@@ -84,7 +77,7 @@ pub struct Flag {
 
 #[derive(Clone)]
 struct AppState {
-    modem_url: String,
+    modem: Modem,
     send_policy: SendPolicy,
     rate_limiter: RateLimiter,
     prometheus_handle: PrometheusHandle,
@@ -166,9 +159,10 @@ pub async fn start_server(
             parse_failures: std::sync::atomic::AtomicU64::new(0),
         })
     });
+    let modem = config.modem;
     let send_policy = SendPolicy::default();
     let app_state = AppState {
-        modem_url: config.modem_url.clone(),
+        modem: modem.clone(),
         send_policy: send_policy.clone(),
         rate_limiter: config.rate_limiter,
         prometheus_handle: config.prometheus_handle,
@@ -210,7 +204,7 @@ pub async fn start_server(
 
     // Start SMS polling task if enabled
     if config.poll_interval > 0 {
-        let poll_modem_url = config.modem_url.clone();
+        let poll_modem = modem.clone();
         let poll_interval_secs = config.poll_interval;
         let log_sensitive = config.log_sensitive;
         let poll_balance = balance_state.clone();
@@ -230,7 +224,7 @@ pub async fn start_server(
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(next_delay_secs)) => {
                         info!("Polling for new SMS messages...");
-                        match poll_sms(&poll_modem_url, log_sensitive, &mut seen, poll_balance.as_ref()).await {
+                        match poll_sms(&poll_modem, log_sensitive, &mut seen, poll_balance.as_ref()).await {
                             Ok((count, logged)) => {
                                 consecutive_errors = 0;
                                 next_delay_secs = poll_interval_secs;
@@ -269,7 +263,7 @@ pub async fn start_server(
     // the modem stays honest, plus its own counter.
     if let Some(state) = balance_state.clone().filter(|s| s.config.is_active()) {
         {
-            let bal_modem_url = config.modem_url.clone();
+            let bal_modem = modem.clone();
             let bal_policy = send_policy.clone();
             let log_sensitive = config.log_sensitive;
             let mut bal_shutdown_rx = shutdown_rx.clone();
@@ -292,7 +286,7 @@ pub async fn start_server(
                     }
                     // A restart must not cost a message if the last reply is recent.
                     if std::mem::take(&mut just_started) {
-                        delay = balance_request_wait(&bal_modem_url, cfg).await;
+                        delay = balance_request_wait(&bal_modem, cfg).await;
                         if !delay.is_zero() {
                             info!(
                                 "Last balance reply is recent, next request in {}",
@@ -302,8 +296,7 @@ pub async fn start_server(
                         }
                     }
                     delay = cfg.interval;
-                    match send_and_count(&bal_modem_url, &to, &cfg.request_text, &bal_policy).await
-                    {
+                    match send_and_count(&bal_modem, &to, &cfg.request_text, &bal_policy).await {
                         Ok(outcome) => {
                             match outcome {
                                 SendOutcome::Sent => {
@@ -335,14 +328,14 @@ pub async fn start_server(
     // silently stopped working is only discovered at the moment it is needed.
     // This is exactly how a PIN-locked SIM went unnoticed for eight days.
     {
-        let health_modem_url = config.modem_url.clone();
+        let health_modem = modem.clone();
         let health_state = modem_health.clone();
         let mut health_shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let interval = std::time::Duration::from_secs(MODEM_HEALTH_INTERVAL_SECS);
             let mut last_sim_ready: Option<bool> = None;
             loop {
-                match modem::get_modem_health(&health_modem_url).await {
+                match health_modem.health().await {
                     Ok(health) => {
                         crate::metrics::record_modem_health(Some(&health));
                         *health_state.write().await = Some(health.clone());
@@ -961,7 +954,7 @@ async fn status_handler(State(state): State<AppState>) -> Html<String> {
         } else {
             ""
         },
-        modem_url = html_escape(&state.modem_url),
+        modem_url = html_escape(state.modem.base_url()),
         modem_status = modem_status,
         balance_row = balance_row,
         tls_status = tls_status,
@@ -1065,12 +1058,12 @@ fn format_uptime(duration: std::time::Duration) -> String {
 /// Every path that sends goes through here, so `smser_sms_failed_total` covers
 /// anything that did not go out, whatever the reason.
 async fn send_and_count(
-    modem_url: &str,
+    modem: &Modem,
     to: &str,
     message: &str,
     policy: &SendPolicy,
 ) -> Result<SendOutcome, ModemError> {
-    let report = modem::send_sms_confirmed(modem_url, to, message, policy).await;
+    let report = modem.send_sms_confirmed(to, message, policy).await;
     match &report.result {
         Ok(SendOutcome::Sent) => {
             counter!("smser_sms_sent_total").increment(1);
@@ -1082,13 +1075,6 @@ async fn send_and_count(
     }
     counter!("smser_sms_retries_total").increment(u64::from(report.attempts.saturating_sub(1)));
     report.result
-}
-
-fn unconfirmed_response() -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "status": "unconfirmed",
-        "message": "The modem did not confirm whether the SMS was sent. Do not retry automatically"
-    }))
 }
 
 /// Alertmanager retries 5xx but drops an alert on 4xx, so a message the modem
@@ -1111,7 +1097,7 @@ fn not_sent(status: StatusCode, message: String) -> NotSent {
 async fn send_sms_handler(
     State(state): State<AppState>,
     Json(payload): Json<SendSmsRequest>,
-) -> Result<Json<serde_json::Value>, NotSent> {
+) -> Result<Json<SendSmsResponse>, NotSent> {
     counter!("smser_http_requests_total", "endpoint" => "/send-sms").increment(1);
 
     if state.log_sensitive {
@@ -1134,57 +1120,69 @@ async fn send_sms_handler(
         ));
     }
 
-    // Check rate limit
-    if let Err(e) = state
-        .rate_limiter
-        .check_and_increment(payload.client.as_deref())
-    {
-        error!("Rate limit exceeded: {}", e);
+    dispatch(
+        &state,
+        &payload.to,
+        &payload.message,
+        payload.client.as_deref(),
+    )
+    .await
+}
+
+/// Sends an SMS for an HTTP request, if the quotas of `client` allow it.
+async fn dispatch(
+    state: &AppState,
+    to: &str,
+    message: &str,
+    client: Option<&str>,
+) -> Result<Json<SendSmsResponse>, NotSent> {
+    let client_name = client.unwrap_or("none");
+
+    if let Err(e) = state.rate_limiter.check_and_increment(client) {
+        error!("Rate limit exceeded (client: {}): {}", client_name, e);
         return Err(not_sent(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Rate limit exceeded: {}", e),
         ));
     }
 
-    match send_and_count(
-        &state.modem_url,
-        &payload.to,
-        &payload.message,
-        &state.send_policy,
-    )
-    .await
+    let (status, reply) = match send_and_count(&state.modem, to, message, &state.send_policy).await
     {
-        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
         Ok(SendOutcome::Sent) => {
             if state.log_sensitive {
                 info!(
-                    "SMS sent successfully to {} (client: {})",
-                    payload.to,
-                    payload.client.as_deref().unwrap_or("none")
+                    "SMS sent successfully to {} (client: {}): {:?}",
+                    to, client_name, message
                 );
             } else {
-                info!(
-                    "SMS sent successfully (client: {})",
-                    payload.client.as_deref().unwrap_or("none")
-                );
+                info!("SMS sent successfully (client: {})", client_name);
             }
-            Ok(Json(
-                serde_json::json!({"status": "success", "message": "SMS sent successfully!"}),
-            ))
+            (ResponseStatus::Success, "SMS sent successfully!")
         }
+        Ok(SendOutcome::Unconfirmed) => (
+            ResponseStatus::Unconfirmed,
+            "The modem did not confirm whether the SMS was sent. Do not retry automatically",
+        ),
         Err(e) => {
-            error!("Error sending SMS: {}", e);
-            let status = send_error_status(&e);
-            Err(not_sent(status, format!("Failed to send SMS: {}", e)))
+            error!("Error sending SMS (client: {}): {}", client_name, e);
+            return Err(not_sent(
+                send_error_status(&e),
+                format!("Failed to send SMS: {}", e),
+            ));
         }
-    }
+    };
+    Ok(Json(SendSmsResponse {
+        status,
+        message: reply.to_string(),
+    }))
 }
 
+/// Sends alerts to the default number, with the quotas of client `alertmanager`.
 #[cfg(feature = "alertmanager")]
 async fn alertmanager_handler(
     State(state): State<AppState>,
     Json(payload): Json<AlertManagerWebhook>,
-) -> Result<Json<serde_json::Value>, NotSent> {
+) -> Result<Json<SendSmsResponse>, NotSent> {
     counter!("smser_http_requests_total", "endpoint" => "/alertmanager").increment(1);
 
     info!(
@@ -1192,54 +1190,25 @@ async fn alertmanager_handler(
         payload.status
     );
 
-    let to = match &state.alert_phone_number {
-        Some(phone) => phone,
-        None => {
-            error!("Alert Manager webhook received but no alert_phone_number configured");
-            return Err(not_sent(
-                StatusCode::BAD_REQUEST,
-                "Alert phone number not configured".to_string(),
-            ));
-        }
-    };
-
-    let message = alertmanager::format_alert_message(&payload);
-
-    // Check rate limit (use "alertmanager" as client name for per-client limits)
-    if let Err(e) = state.rate_limiter.check_and_increment(Some("alertmanager")) {
-        error!("Rate limit exceeded for alert SMS: {}", e);
+    let Some(to) = &state.alert_phone_number else {
+        error!("Alert Manager webhook received but no alert_phone_number configured");
         return Err(not_sent(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("Rate limit exceeded: {}", e),
+            StatusCode::BAD_REQUEST,
+            "Alert phone number not configured".to_string(),
         ));
-    }
-
-    match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
-        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
-        Ok(SendOutcome::Sent) => {
-            if state.log_sensitive {
-                info!("Alert SMS sent successfully to {}: {:?}", to, message);
-            } else {
-                info!("Alert SMS sent successfully");
-            }
-            Ok(Json(
-                serde_json::json!({"status": "success", "message": "Alert SMS sent successfully!"}),
-            ))
-        }
-        Err(e) => {
-            error!("Error sending alert SMS: {}", e);
-            let status = send_error_status(&e);
-            Err(not_sent(status, format!("Failed to send alert SMS: {}", e)))
-        }
-    }
+    };
+    let message = alertmanager::format_alert_message(&payload);
+    dispatch(&state, to, &message, Some("alertmanager")).await
 }
 
+/// Sends alerts to a named receiver, with the quotas of client
+/// `alertmanager:<name>`.
 #[cfg(feature = "alertmanager")]
 async fn alertmanager_named_handler(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Json(payload): Json<AlertManagerWebhook>,
-) -> Result<Json<serde_json::Value>, NotSent> {
+) -> Result<Json<SendSmsResponse>, NotSent> {
     counter!("smser_http_requests_total", "endpoint" => "/alertmanager", "receiver" => name.clone())
         .increment(1);
 
@@ -1248,56 +1217,19 @@ async fn alertmanager_named_handler(
         name, payload.status
     );
 
-    let to = match state.alert_receivers.get(&name) {
-        Some(phone) => phone,
-        None => {
-            error!(
-                "Alert Manager webhook received for unknown receiver '{}'",
-                name
-            );
-            return Err(not_sent(
-                StatusCode::NOT_FOUND,
-                format!("Unknown alert receiver '{}'", name),
-            ));
-        }
-    };
-
-    let message = alertmanager::format_alert_message(&payload);
-
-    // Check rate limit (use "alertmanager:<name>" as client name for per-receiver limits)
-    let client_name = format!("alertmanager:{}", name);
-    if let Err(e) = state.rate_limiter.check_and_increment(Some(&client_name)) {
+    let Some(to) = state.alert_receivers.get(&name) else {
         error!(
-            "Rate limit exceeded for alert SMS (receiver '{}'): {}",
-            name, e
+            "Alert Manager webhook received for unknown receiver '{}'",
+            name
         );
         return Err(not_sent(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("Rate limit exceeded: {}", e),
+            StatusCode::NOT_FOUND,
+            format!("Unknown alert receiver '{}'", name),
         ));
-    }
-
-    match send_and_count(&state.modem_url, to, &message, &state.send_policy).await {
-        Ok(SendOutcome::Unconfirmed) => Ok(unconfirmed_response()),
-        Ok(SendOutcome::Sent) => {
-            if state.log_sensitive {
-                info!(
-                    "Alert SMS sent successfully to {} (receiver '{}'): {:?}",
-                    to, name, message
-                );
-            } else {
-                info!("Alert SMS sent successfully (receiver '{}')", name);
-            }
-            Ok(Json(
-                serde_json::json!({"status": "success", "message": "Alert SMS sent successfully!"}),
-            ))
-        }
-        Err(e) => {
-            error!("Error sending alert SMS (receiver '{}'): {}", name, e);
-            let status = send_error_status(&e);
-            Err(not_sent(status, format!("Failed to send alert SMS: {}", e)))
-        }
-    }
+    };
+    let message = alertmanager::format_alert_message(&payload);
+    let client = format!("alertmanager:{}", name);
+    dispatch(&state, to, &message, Some(&client)).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1327,19 +1259,8 @@ fn default_sort_type() -> SortType {
 async fn get_sms_handler(
     State(state): State<AppState>,
     Query(params): Query<GetSmsRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<GetSmsResponse>, (StatusCode, String)> {
     counter!("smser_http_requests_total", "endpoint" => "/get-sms").increment(1);
-
-    let (session_id, token) = match modem::get_session_info(&state.modem_url).await {
-        Ok((s, t)) => (s, t),
-        Err(e) => {
-            error!("Error getting session info: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get session info: {}", e),
-            ));
-        }
-    };
 
     let sms_params = modem::SmsListParams {
         page_index: 1,
@@ -1350,10 +1271,11 @@ async fn get_sms_handler(
         unread_preferred: params.unread_preferred,
     };
 
-    match modem::get_sms_list(&state.modem_url, &session_id, &token, sms_params).await {
-        Ok(response) => Ok(Json(
-            serde_json::json!({"status": "success", "messages": response.messages.message}),
-        )),
+    match state.modem.sms_list(sms_params).await {
+        Ok(response) => Ok(Json(GetSmsResponse {
+            status: ResponseStatus::Success,
+            messages: response.messages.message,
+        })),
         Err(e) => {
             error!("Error receiving SMS: {}", e);
             let status = match e {
@@ -1391,10 +1313,9 @@ struct SeenMessages {
 
 /// Reads one page of the inbox, newest messages first.
 async fn read_inbox_page(
-    modem_url: &str,
+    modem: &Modem,
     page_index: i32,
 ) -> Result<Vec<modem::SmsMessage>, ModemError> {
-    let (session_id, token) = modem::get_session_info(modem_url).await?;
     let params = modem::SmsListParams {
         page_index,
         box_type: BoxType::LocalInbox,
@@ -1403,17 +1324,17 @@ async fn read_inbox_page(
         ascending: false,
         unread_preferred: true,
     };
-    let page = modem::get_sms_list(modem_url, &session_id, &token, params).await?;
+    let page = modem.sms_list(params).await?;
     Ok(page.messages.message)
 }
 
 /// Reads the whole inbox, page by page. If a page fails, returns the messages
 /// before it together with the error.
-async fn read_inbox(modem_url: &str) -> (Vec<modem::SmsMessage>, Result<(), ModemError>) {
+async fn read_inbox(modem: &Modem) -> (Vec<modem::SmsMessage>, Result<(), ModemError>) {
     let mut keys = HashSet::new();
     let mut messages = Vec::new();
     for page_index in 1..=POLL_MAX_PAGES {
-        let page = match read_inbox_page(modem_url, page_index).await {
+        let page = match read_inbox_page(modem, page_index).await {
             Ok(page) => page,
             Err(e) => return (messages, Err(e)),
         };
@@ -1430,10 +1351,10 @@ async fn read_inbox(modem_url: &str) -> (Vec<modem::SmsMessage>, Result<(), Mode
 /// How long the first balance request after a start can wait, judging by the
 /// last reply in the inbox. Zero if the inbox does not tell.
 async fn balance_request_wait(
-    modem_url: &str,
+    modem: &Modem,
     config: &crate::balance::BalanceConfig,
 ) -> std::time::Duration {
-    let (messages, scan) = read_inbox(modem_url).await;
+    let (messages, scan) = read_inbox(modem).await;
     if let Err(e) = scan {
         warn!("Could not read the whole inbox for the last balance: {}", e);
     }
@@ -1452,12 +1373,12 @@ async fn balance_request_wait(
 /// with before the error is returned, so that one bad old message cannot hide
 /// the new ones.
 async fn poll_sms(
-    modem_url: &str,
+    modem: &Modem,
     log_sensitive: bool,
     seen: &mut SeenMessages,
     balance: Option<&Arc<BalanceState>>,
 ) -> Result<(usize, usize), ModemError> {
-    let (messages, scan) = read_inbox(modem_url).await;
+    let (messages, scan) = read_inbox(modem).await;
     let is_new = |msg: &modem::SmsMessage| !seen.keys.contains(&message_key(msg));
 
     let mut logged_count = 0usize;
@@ -1545,25 +1466,33 @@ mod tests {
         let unconfirmed = value("smser_sms_unconfirmed_total");
 
         let (url, _) = FakeModem::start(&["failed", "sent"]).await;
-        assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
+        assert!(
+            send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
+                .await
+                .is_ok()
+        );
         assert_eq!(value("smser_sms_retries_total"), retries + 1);
 
         // The retry counts even though the sequence then breaks off.
         let (url, _) = FakeModem::start(&["failed", "failed", "no session"]).await;
         assert!(
-            send_and_count(&url, TO, "hi", &fast_policy())
+            send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
                 .await
                 .is_err()
         );
         assert_eq!(value("smser_sms_retries_total"), retries + 2);
 
         let (url, _) = FakeModem::start(&["pending"]).await;
-        assert!(send_and_count(&url, TO, "hi", &fast_policy()).await.is_ok());
+        assert!(
+            send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
+                .await
+                .is_ok()
+        );
         assert_eq!(value("smser_sms_unconfirmed_total"), unconfirmed + 1);
 
         let (url, _) = FakeModem::start(&["failed"]).await;
         let failed = value("smser_sms_failed_total");
-        let err = send_and_count(&url, TO, "hi", &fast_policy())
+        let err = send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
             .await
             .unwrap_err();
         assert!(value("smser_sms_failed_total") > failed);
@@ -1580,7 +1509,7 @@ mod tests {
 
     /// A modem with only an inbox: index, date and content, newest first. A page
     /// with a message `broken` cannot be read.
-    async fn inbox_modem() -> (String, Inbox) {
+    async fn inbox_modem() -> (Modem, Inbox) {
         async fn list(State(inbox): State<Inbox>, body: String) -> String {
             let number = |tag: &str| -> usize {
                 let rest = body.split(&format!("<{tag}>")).nth(1).unwrap();
@@ -1623,7 +1552,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (url, inbox)
+        (Modem::new(&url).unwrap(), inbox)
     }
 
     fn sms(index: i32, content: &str) -> (i32, String, String) {
@@ -1633,19 +1562,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_poll_reads_all_pages() {
-        let (url, inbox) = inbox_modem().await;
+        let (modem, inbox) = inbox_modem().await;
         let mut seen = SeenMessages::default();
         for size in [0, 19, 20, 45] {
             *inbox.lock().unwrap() = (0..size).rev().map(|i| sms(i, "hi")).collect();
-            let (count, _) = poll_sms(&url, false, &mut seen, None).await.unwrap();
+            let (count, _) = poll_sms(&modem, false, &mut seen, None).await.unwrap();
             assert_eq!(count, size as usize);
         }
         // Nothing new, then one with a lower index, as after a modem reset.
-        let (_, logged) = poll_sms(&url, false, &mut seen, None).await.unwrap();
+        let (_, logged) = poll_sms(&modem, false, &mut seen, None).await.unwrap();
         assert_eq!(logged, 0);
         let newest = (0, "2026-12-02 00:00:00".to_string(), "hi".to_string());
         inbox.lock().unwrap().insert(0, newest);
-        let result = poll_sms(&url, false, &mut seen, None).await.unwrap();
+        let result = poll_sms(&modem, false, &mut seen, None).await.unwrap();
         assert_eq!(result, (46, 1));
     }
 
@@ -1674,7 +1603,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_poll_uses_the_pages_before_a_broken_one() {
-        let (url, inbox) = inbox_modem().await;
+        let (modem, inbox) = inbox_modem().await;
         let bal = balance_state();
         let mut seen = SeenMessages::default();
         // Page one has a fresh balance and a newer malformed reply. Page two has
@@ -1692,7 +1621,7 @@ mod tests {
 
         *inbox.lock().unwrap() = messages("broken");
         for _ in 0..2 {
-            let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+            let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
             assert!(result.is_err());
             assert_eq!(balance_and_failures(&bal).await, (Some(5.0), 1));
             assert_eq!((seen.keys.len(), seen.scanned), (20, false));
@@ -1700,35 +1629,35 @@ mod tests {
 
         // Recovered: only page two is new, and its malformed reply is outdated.
         *inbox.lock().unwrap() = messages("£5");
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert_eq!(result.unwrap(), (25, 5));
         assert_eq!(balance_and_failures(&bal).await, (Some(5.0), 1));
 
         // It breaks again while a message arrives. Page two is not forgotten.
         *inbox.lock().unwrap() = messages("broken");
         inbox.lock().unwrap().insert(0, sms(25, "£4"));
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert!(result.is_err());
         assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
         assert_eq!((seen.keys.len(), seen.scanned), (26, true));
 
         // Not even page one: nothing changes.
         inbox.lock().unwrap()[0] = sms(25, "broken");
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert!(result.is_err());
         assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
         assert_eq!(seen.keys.len(), 26);
 
         *inbox.lock().unwrap() = messages("£5");
         inbox.lock().unwrap().insert(0, sms(25, "£4"));
-        let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
+        let result = poll_sms(&modem, false, &mut seen, Some(&bal)).await;
         assert_eq!(result.unwrap(), (26, 0));
         assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
     }
 
     #[tokio::test]
     async fn test_restart_waits_if_the_last_balance_is_recent() {
-        let (url, inbox) = inbox_modem().await;
+        let (modem, inbox) = inbox_modem().await;
         let week = Duration::from_secs(7 * 86_400);
         let mut config = balance_state().config.clone();
         config.interval = week;
@@ -1739,24 +1668,24 @@ mod tests {
             (index, date, content.to_string())
         };
 
-        assert!(balance_request_wait(&url, &config).await.is_zero());
+        assert!(balance_request_wait(&modem, &config).await.is_zero());
         *inbox.lock().unwrap() = vec![dated(2, 1, "not a balance"), dated(1, 5, "£5")];
-        let wait = balance_request_wait(&url, &config).await.as_secs_f64();
+        let wait = balance_request_wait(&modem, &config).await.as_secs_f64();
         assert!((wait - 2.0 * 86_400.0).abs() < 60.0, "{wait}");
         *inbox.lock().unwrap() = vec![dated(1, 8, "£5")];
-        assert!(balance_request_wait(&url, &config).await.is_zero());
+        assert!(balance_request_wait(&modem, &config).await.is_zero());
         // Unreadable: ask, rather than wait without knowing.
         *inbox.lock().unwrap() = vec![dated(1, 1, "broken")];
-        assert!(balance_request_wait(&url, &config).await.is_zero());
+        assert!(balance_request_wait(&modem, &config).await.is_zero());
     }
 
     #[tokio::test]
     async fn test_poll_counts_each_malformed_balance_reply_once() {
-        let (url, inbox) = inbox_modem().await;
+        let (modem, inbox) = inbox_modem().await;
         // Polls twice, since the second poll must not change anything.
         let poll = async |bal: &Arc<BalanceState>, seen: &mut SeenMessages| {
-            poll_sms(&url, false, seen, Some(bal)).await.unwrap();
-            poll_sms(&url, false, seen, Some(bal)).await.unwrap();
+            poll_sms(&modem, false, seen, Some(bal)).await.unwrap();
+            poll_sms(&modem, false, seen, Some(bal)).await.unwrap();
             balance_and_failures(bal).await
         };
         let set = |messages: &[(i32, &str)]| {
@@ -1825,7 +1754,7 @@ mod tests {
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
                 // Nothing listens here, so the modem probe fails.
-                modem_url: "http://127.0.0.1:1".to_string(),
+                modem: Modem::new("http://127.0.0.1:1").unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -1982,7 +1911,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2040,7 +1969,7 @@ mod tests {
         let url = format!("http://{}/send-sms", listener.local_addr().unwrap());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let config = ServerConfig {
-            modem_url,
+            modem: Modem::new(&modem_url).unwrap(),
             prometheus_handle: setup_metrics(),
             rate_limiter: RateLimiter::new(1, 1, vec![]),
             #[cfg(feature = "alertmanager")]
@@ -2073,6 +2002,57 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// All routes that send, against a fake modem: what they answer, and whose
+    /// quota they use.
+    #[tokio::test]
+    #[cfg(feature = "alertmanager")]
+    async fn test_sending_routes() {
+        let (modem_url, _) = FakeModem::start(&["sent"]).await;
+        let limits = ["app:1:9", "alertmanager:1:9", "alertmanager:ops:1:9"]
+            .map(|limit| crate::metrics::ClientLimit::parse(limit).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let config = ServerConfig {
+            modem: Modem::new(&modem_url).unwrap(),
+            prometheus_handle: setup_metrics(),
+            rate_limiter: RateLimiter::new(100, 1000, limits.to_vec()),
+            alert_phone_number: Some(TO.to_string()),
+            alert_receivers: HashMap::from([("ops".to_string(), TO.to_string())]),
+            tls_cert: None,
+            tls_key: None,
+            http_redirect_port: None,
+            redirect_host: None,
+            log_sensitive: true,
+            poll_interval: 0,
+            balance: None,
+            flags: Vec::new(),
+        };
+        let server = tokio::spawn(start_server(listener, rx, config));
+        let alert = serde_json::json!({
+            "version": "4", "groupKey": "", "status": "firing", "receiver": "sms",
+            "groupLabels": {}, "commonLabels": {}, "commonAnnotations": {},
+            "externalURL": "", "alerts": []
+        });
+        let sms = serde_json::json!({"to": TO, "message": "hi", "client": "app"});
+        for (path, body) in [
+            ("/send-sms", &sms),
+            ("/alertmanager", &alert),
+            ("/alertmanager/ops", &alert),
+        ] {
+            let post = || Client::new().post(format!("{url}{path}")).json(body).send();
+            let response = post().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let reply: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(reply["status"], "success", "{path}");
+            // Each has a quota of one an hour.
+            let response = post().await.unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        }
+        tx.send(()).unwrap();
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_metrics_endpoint() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2085,7 +2065,7 @@ mod tests {
             crate::metrics::update_limits_metrics(100, 1000);
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2138,7 +2118,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2187,7 +2167,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url: "http://localhost:8080".to_string(),
+                modem: Modem::new("http://localhost:8080").unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 alert_phone_number: Some("+441234567890".to_string()),
@@ -2233,7 +2213,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url: "http://localhost:8080".to_string(),
+                modem: Modem::new("http://localhost:8080").unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2307,7 +2287,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 alert_phone_number: Some("+441234567890".to_string()),
@@ -2376,7 +2356,7 @@ mod tests {
             let mut receivers = HashMap::new();
             receivers.insert("oncall".to_string(), "+449876543210".to_string());
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 alert_phone_number: None,
@@ -2456,7 +2436,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2525,7 +2505,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]

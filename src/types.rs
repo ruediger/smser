@@ -9,6 +9,38 @@ use strum_macros::{Display, EnumString};
 pub const RESULT_HEADER: &str = "x-smser-result";
 pub const RESULT_NOT_SENT: &str = "not-sent";
 
+/// Body of `POST /send-sms`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SendSmsRequest {
+    pub to: String,
+    pub message: String,
+    /// Optional client name for per-client rate limiting
+    #[serde(default)]
+    pub client: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponseStatus {
+    Success,
+    /// It is not known whether the SMS was sent.
+    Unconfirmed,
+}
+
+/// Reply to `POST /send-sms` and the Alertmanager webhooks, unless they fail.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SendSmsResponse {
+    pub status: ResponseStatus,
+    pub message: String,
+}
+
+/// Reply to `GET /get-sms`, unless it fails.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct GetSmsResponse {
+    pub status: ResponseStatus,
+    pub messages: Vec<SmsMessage>,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Serialize_repr, Deserialize_repr, Display, ValueEnum, EnumString,
 )]
