@@ -402,7 +402,10 @@ fn post(client: &HttpClient, url: String, session: &Session) -> reqwest::Request
         .header("Content-Type", "text/xml")
 }
 
-/// A modem and the connections to it, which clones share.
+/// A modem and the connections to it.
+///
+/// Make one per physical modem and clone it for each user. Clones share the
+/// connections and take turns sending, but separately made ones do not.
 #[derive(Clone)]
 pub struct Modem {
     url: String,
@@ -414,7 +417,7 @@ pub struct Modem {
     /// The modem reports only the status of its latest send, so a send and its
     /// confirmation must not overlap with another one.
     ///
-    /// This covers one process only. Another program sending through the same
+    /// This covers only clones of the same `Modem`. Another program sending through the same
     /// modem at the same time, including a second `smser` without
     /// `--remote-url`, can cause a wrong result. The README tells users not to
     /// do that.
@@ -423,21 +426,20 @@ pub struct Modem {
 
 impl Modem {
     /// `url` is the base address, such as `http://192.168.8.1`.
-    pub fn new(url: &str) -> Self {
+    ///
+    /// Fails only if the HTTP client cannot be set up, not if the modem is
+    /// unreachable.
+    pub fn new(url: &str) -> Result<Self, Error> {
         let builder = || HttpClient::builder().timeout(Duration::from_secs(10));
-        Self {
+        Ok(Self {
             url: url.to_string(),
             // An E3372 closes a connection that was idle for 10 s.
             client: builder()
                 .pool_idle_timeout(Duration::from_secs(5))
-                .build()
-                .expect("Failed to set up the HTTP client"),
-            send_client: builder()
-                .pool_max_idle_per_host(0)
-                .build()
-                .expect("Failed to set up the HTTP client"),
+                .build()?,
+            send_client: builder().pool_max_idle_per_host(0).build()?,
             send_lock: Arc::default(),
-        }
+        })
     }
 
     pub fn base_url(&self) -> &str {
@@ -790,7 +792,7 @@ mod health_tests {
     #[tokio::test]
     async fn test_unreachable_modem() {
         // Nothing listens here.
-        let modem = Modem::new("http://127.0.0.1:1");
+        let modem = Modem::new("http://127.0.0.1:1").unwrap();
         let params = SmsListParams {
             page_index: 1,
             box_type: BoxType::LocalInbox,
@@ -1112,6 +1114,7 @@ pub(crate) mod send_tests {
     ) -> (Result<SendOutcome, Error>, u32) {
         let (url, modem) = FakeModem::start_after(shown, script).await;
         let report = Modem::new(&url)
+            .unwrap()
             .send_sms_confirmed(TO, "hi", &fast_policy())
             .await;
         assert_eq!(report.attempts as usize, modem.sends());
@@ -1153,7 +1156,10 @@ pub(crate) mod send_tests {
             retry_delays: vec![],
             ..SendPolicy::default()
         };
-        let report = Modem::new(&url).send_sms_confirmed(TO, "hi", &policy).await;
+        let report = Modem::new(&url)
+            .unwrap()
+            .send_sms_confirmed(TO, "hi", &policy)
+            .await;
         assert!(matches!(
             report.result,
             Err(Error::SendFailed { attempts: 1 })
@@ -1212,7 +1218,10 @@ pub(crate) mod send_tests {
     #[tokio::test]
     async fn test_dropped_connection_is_not_a_definite_failure() {
         let url = raw_modem(None).await;
-        let result = Modem::new(&url).send_sms(&session(), TO, "hi").await;
+        let result = Modem::new(&url)
+            .unwrap()
+            .send_sms(&session(), TO, "hi")
+            .await;
         assert!(
             matches!(result, Err(Error::SubmissionUnknown(_))),
             "{result:?}"
@@ -1220,6 +1229,7 @@ pub(crate) mod send_tests {
 
         // Never connected, so nothing was submitted.
         let result = Modem::new("http://127.0.0.1:1")
+            .unwrap()
             .send_sms(&session(), TO, "hi")
             .await;
         assert!(matches!(result, Err(Error::ReqwestError(_))), "{result:?}");
@@ -1263,7 +1273,7 @@ pub(crate) mod send_tests {
             )
             .into_make_service_with_connect_info::<SocketAddr>();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let modem = Modem::new(&format!("http://{}", listener.local_addr().unwrap()));
+        let modem = Modem::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         for _ in 0..3 {
@@ -1273,6 +1283,61 @@ pub(crate) mod send_tests {
         let (reads, sends) = (reads.lock().unwrap(), sends.lock().unwrap());
         assert_eq!((reads.len(), sends.len()), (1, 3));
         assert!(reads.is_disjoint(&sends));
+    }
+
+    #[tokio::test]
+    async fn test_clones_take_turns_sending() {
+        /// When each SMS was submitted. It is in progress for `BUSY`.
+        type Sends = Arc<Mutex<Vec<Instant>>>;
+        const BUSY: Duration = Duration::from_millis(100);
+
+        let sends = Sends::default();
+        let app = Router::new()
+            .route(
+                "/api/webserver/SesTokInfo",
+                get(|| async {
+                    "<response><SesInfo>SessionID=s</SesInfo><TokInfo>t</TokInfo></response>"
+                }),
+            )
+            .route(
+                "/api/sms/send-sms",
+                post(|State(sends): State<Sends>| async move {
+                    sends.lock().unwrap().push(Instant::now());
+                    "<response>OK</response>"
+                }),
+            )
+            .route(
+                "/api/sms/send-status",
+                get(|State(sends): State<Sends>| async move {
+                    let (sending, sent) = match sends.lock().unwrap().last() {
+                        Some(start) if start.elapsed() < BUSY => (TO, ""),
+                        Some(_) => ("", TO),
+                        None => ("", ""),
+                    };
+                    format!(
+                        "<response><Phone>{sending}</Phone><SucPhone>{sent}</SucPhone>\
+                         <FailPhone></FailPhone></response>"
+                    )
+                }),
+            )
+            .with_state(sends.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let modem = Modem::new(&url).unwrap();
+        let (clone, policy) = (modem.clone(), fast_policy());
+        let (a, b) = tokio::join!(
+            modem.send_sms_confirmed(TO, "a", &policy),
+            clone.send_sms_confirmed(TO, "b", &policy),
+        );
+        for report in [a, b] {
+            assert!(matches!(report.result, Ok(SendOutcome::Sent)));
+        }
+        let sends = sends.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        // The second one waited for the result of the first.
+        assert!(sends[1] - sends[0] >= BUSY);
     }
 
     #[tokio::test]
@@ -1287,9 +1352,14 @@ pub(crate) mod send_tests {
             unread_preferred: true,
         };
         for error in [
-            Modem::new(&url).session().await.err().unwrap(),
-            Modem::new(&url).sms_list(params).await.unwrap_err(),
+            Modem::new(&url).unwrap().session().await.err().unwrap(),
             Modem::new(&url)
+                .unwrap()
+                .sms_list(params)
+                .await
+                .unwrap_err(),
+            Modem::new(&url)
+                .unwrap()
                 .send_sms(&session(), TO, "hi")
                 .await
                 .unwrap_err(),

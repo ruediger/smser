@@ -454,7 +454,14 @@ pub async fn run() -> ExitCode {
                         return ExitCode::SUCCESS;
                     }
                     let policy = modem::SendPolicy::default();
-                    match modem::Modem::new(&args.modem_url)
+                    let modem = match modem::Modem::new(&args.modem_url) {
+                        Ok(modem) => modem,
+                        Err(e) => {
+                            eprintln!("Error sending SMS: {}", e);
+                            return EXIT_FAILURE.into();
+                        }
+                    };
+                    match modem
                         .send_sms_confirmed(&to, &message, &policy)
                         .await
                         .result
@@ -526,7 +533,11 @@ pub async fn run() -> ExitCode {
                         unread_preferred,
                     };
 
-                    match modem::Modem::new(&args.modem_url).sms_list(params).await {
+                    let received = match modem::Modem::new(&args.modem_url) {
+                        Ok(modem) => modem.sms_list(params).await,
+                        Err(e) => Err(e),
+                    };
+                    match received {
                         Ok(response) => response.messages.message,
                         Err(e) => {
                             eprintln!("Error receiving SMS: {}", e);
@@ -643,6 +654,13 @@ pub async fn run() -> ExitCode {
                 _ => None,
             };
 
+            let modem = match modem::Modem::new(&args.modem_url) {
+                Ok(modem) => modem,
+                Err(e) => {
+                    eprintln!("Error setting up the modem connection: {}", e);
+                    return EXIT_FAILURE.into();
+                }
+            };
             let handle = setup_metrics();
             update_limits_metrics(hourly_limit, daily_limit);
             update_client_limits_metrics(&client_limits);
@@ -654,7 +672,7 @@ pub async fn run() -> ExitCode {
                 .expect("Failed to bind to port");
             let (_tx, rx) = tokio::sync::oneshot::channel(); // Create a channel
             let config = crate::server::ServerConfig {
-                modem_url: args.modem_url,
+                modem,
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]

@@ -37,7 +37,7 @@ use tracing::{error, info, warn};
 const MODEM_HEALTH_INTERVAL_SECS: u64 = 300;
 
 pub struct ServerConfig {
-    pub modem_url: String,
+    pub modem: Modem,
     pub prometheus_handle: PrometheusHandle,
     pub rate_limiter: RateLimiter,
     #[cfg(feature = "alertmanager")]
@@ -147,7 +147,7 @@ pub async fn start_server(
             parse_failures: std::sync::atomic::AtomicU64::new(0),
         })
     });
-    let modem = Modem::new(&config.modem_url);
+    let modem = config.modem;
     let send_policy = SendPolicy::default();
     let app_state = AppState {
         modem: modem.clone(),
@@ -1426,7 +1426,7 @@ mod tests {
 
         let (url, _) = FakeModem::start(&["failed", "sent"]).await;
         assert!(
-            send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
+            send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
                 .await
                 .is_ok()
         );
@@ -1435,7 +1435,7 @@ mod tests {
         // The retry counts even though the sequence then breaks off.
         let (url, _) = FakeModem::start(&["failed", "failed", "no session"]).await;
         assert!(
-            send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
+            send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
                 .await
                 .is_err()
         );
@@ -1443,7 +1443,7 @@ mod tests {
 
         let (url, _) = FakeModem::start(&["pending"]).await;
         assert!(
-            send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
+            send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
                 .await
                 .is_ok()
         );
@@ -1451,7 +1451,7 @@ mod tests {
 
         let (url, _) = FakeModem::start(&["failed"]).await;
         let failed = value("smser_sms_failed_total");
-        let err = send_and_count(&Modem::new(&url), TO, "hi", &fast_policy())
+        let err = send_and_count(&Modem::new(&url).unwrap(), TO, "hi", &fast_policy())
             .await
             .unwrap_err();
         assert!(value("smser_sms_failed_total") > failed);
@@ -1511,7 +1511,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (Modem::new(&url), inbox)
+        (Modem::new(&url).unwrap(), inbox)
     }
 
     fn sms(index: i32, content: &str) -> (i32, String, String) {
@@ -1689,7 +1689,7 @@ mod tests {
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
                 // Nothing listens here, so the modem probe fails.
-                modem_url: "http://127.0.0.1:1".to_string(),
+                modem: Modem::new("http://127.0.0.1:1").unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -1846,7 +1846,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -1904,7 +1904,7 @@ mod tests {
         let url = format!("http://{}/send-sms", listener.local_addr().unwrap());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let config = ServerConfig {
-            modem_url,
+            modem: Modem::new(&modem_url).unwrap(),
             prometheus_handle: setup_metrics(),
             rate_limiter: RateLimiter::new(1, 1, vec![]),
             #[cfg(feature = "alertmanager")]
@@ -1949,7 +1949,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let config = ServerConfig {
-            modem_url,
+            modem: Modem::new(&modem_url).unwrap(),
             prometheus_handle: setup_metrics(),
             rate_limiter: RateLimiter::new(100, 1000, limits.to_vec()),
             alert_phone_number: Some(TO.to_string()),
@@ -2000,7 +2000,7 @@ mod tests {
             crate::metrics::update_limits_metrics(100, 1000);
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2053,7 +2053,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2102,7 +2102,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url: "http://localhost:8080".to_string(),
+                modem: Modem::new("http://localhost:8080").unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 alert_phone_number: Some("+441234567890".to_string()),
@@ -2148,7 +2148,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url: "http://localhost:8080".to_string(),
+                modem: Modem::new("http://localhost:8080").unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2222,7 +2222,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 alert_phone_number: Some("+441234567890".to_string()),
@@ -2291,7 +2291,7 @@ mod tests {
             let mut receivers = HashMap::new();
             receivers.insert("oncall".to_string(), "+449876543210".to_string());
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 alert_phone_number: None,
@@ -2371,7 +2371,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
@@ -2440,7 +2440,7 @@ mod tests {
             let handle = setup_metrics();
             let rate_limiter = RateLimiter::new(100, 1000, vec![]);
             let config = ServerConfig {
-                modem_url,
+                modem: Modem::new(&modem_url).unwrap(),
                 prometheus_handle: handle,
                 rate_limiter,
                 #[cfg(feature = "alertmanager")]
