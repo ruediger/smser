@@ -51,7 +51,7 @@ To build for a Raspberry Pi 5 (running 64-bit OS) from an x86_64 host:
     ```bash
     cargo build --release --target aarch64-unknown-linux-gnu
     ```
-    *Note: The project uses `ring` for cryptography to avoid GLIBC version mismatches often found with other libraries when cross-compiling.*
+    *Note: The server uses `aws-lc-rs` for TLS, for its post-quantum key exchange (X25519MLKEM768). Its C code needs a C cross-compiler for the target. The binary may need a newer glibc than the Pi has; [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) avoids both problems, for example with `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36`.*
 
 3.  Deploy to the Pi:
     ```bash
@@ -276,7 +276,11 @@ discovered at the moment it is needed.
 Prepaid providers often report the balance only over SMS, and running out of
 credit kills the alerting path *silently* — the webhook is still accepted and
 smser still returns success. See the `--balance-*` flags; omitting
-`--balance-request-to` gives passive operation, which costs nothing.
+`--balance-request-to` gives passive operation, which costs nothing. After a
+restart, the next request waits until the last reply in the inbox is
+`--balance-interval-days` old, so restarts normally do not cost extra messages.
+If it finds no usable reply, for example because the inbox cannot be read or the
+reply was deleted, it sends a request 60 seconds after the start.
 
 > **The balance timestamp is the reply's own date, with up to an hour of skew.**
 >

@@ -179,7 +179,22 @@ pub fn malformed_replies<'a>(
         .collect()
 }
 
-fn now_unix() -> f64 {
+/// How long to wait before the next scheduled request, given the date of the
+/// last balance reply. Zero if a reply is overdue, or its date is unusable.
+pub fn wait_until_due(last_reply: Option<&str>, now: f64, interval: Duration) -> Duration {
+    let Some(last) = last_reply.and_then(message_date_to_unix) else {
+        return Duration::ZERO;
+    };
+    // The date is in the modem's local time, at most 14 hours ahead of UTC.
+    // Anything later is wrong and must not put off the request.
+    if last > now + 14.0 * 3600.0 {
+        return Duration::ZERO;
+    }
+    let age = Duration::from_secs_f64((now - last).max(0.0));
+    interval.saturating_sub(age)
+}
+
+pub fn now_unix() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -305,6 +320,25 @@ was £10.00. You have 1024MB of your data Boost available.";
             message_date_to_unix("  2026-10-20 23:31:57 "),
             Some(1792539117.0)
         );
+    }
+
+    #[test]
+    fn test_wait_until_due() {
+        let day = 86_400;
+        let week = Duration::from_secs(7 * day);
+        let date = "2026-12-20 12:00:00";
+        let sent = message_date_to_unix(date).unwrap();
+        let wait = |last, age: f64| wait_until_due(last, sent + age, week).as_secs();
+
+        assert_eq!(wait(Some(date), 0.0), 7 * day);
+        assert_eq!(wait(Some(date), 2.0 * day as f64), 5 * day);
+        assert_eq!(wait(Some(date), 7.0 * day as f64), 0);
+        assert_eq!(wait(Some(date), 400.0 * day as f64), 0);
+        // The modem's clock can be ahead of UTC, but not by days.
+        assert_eq!(wait(Some(date), -3600.0), 7 * day);
+        assert_eq!(wait(Some(date), -2.0 * day as f64), 0);
+        assert_eq!(wait(None, 0.0), 0);
+        assert_eq!(wait(Some("not a date"), 0.0), 0);
     }
 
     #[test]
