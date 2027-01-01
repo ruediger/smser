@@ -278,8 +278,30 @@ pub async fn start_server(
                 let to = cfg.request_to.clone().expect("is_active checked above");
                 let shown_to = mask_sensitive(&to, log_sensitive);
                 // Small initial delay so a restart loop cannot send repeatedly.
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let mut delay = std::time::Duration::from_secs(60);
+                let mut just_started = true;
                 loop {
+                    tokio::select! {
+                        _ = bal_shutdown_rx.changed() => {
+                            if *bal_shutdown_rx.borrow() {
+                                info!("Balance request task stopped");
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    // A restart must not cost a message if the last reply is recent.
+                    if std::mem::take(&mut just_started) {
+                        delay = balance_request_wait(&bal_modem_url, cfg).await;
+                        if !delay.is_zero() {
+                            info!(
+                                "Last balance reply is recent, next request in {}",
+                                format_uptime(delay)
+                            );
+                            continue;
+                        }
+                    }
+                    delay = cfg.interval;
                     match send_and_count(&bal_modem_url, &to, &cfg.request_text, &bal_policy).await
                     {
                         Ok(outcome) => {
@@ -300,16 +322,6 @@ pub async fn start_server(
                             crate::balance::record_request_sent();
                         }
                         Err(e) => warn!("Balance request failed to send: {}", e),
-                    }
-
-                    tokio::select! {
-                        _ = bal_shutdown_rx.changed() => {
-                            if *bal_shutdown_rx.borrow() {
-                                info!("Balance request task stopped");
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(cfg.interval) => {}
                     }
                 }
             });
@@ -1415,6 +1427,24 @@ async fn read_inbox(modem_url: &str) -> (Vec<modem::SmsMessage>, Result<(), Mode
     (messages, Ok(()))
 }
 
+/// How long the first balance request after a start can wait, judging by the
+/// last reply in the inbox. Zero if the inbox does not tell.
+async fn balance_request_wait(
+    modem_url: &str,
+    config: &crate::balance::BalanceConfig,
+) -> std::time::Duration {
+    let (messages, scan) = read_inbox(modem_url).await;
+    if let Err(e) = scan {
+        warn!("Could not read the whole inbox for the last balance: {}", e);
+    }
+    let last = crate::balance::latest_balance(config, &messages);
+    crate::balance::wait_until_due(
+        last.as_ref().map(|b| b.message_date.as_str()),
+        crate::balance::now_unix(),
+        config.interval,
+    )
+}
+
 /// Poll the modem for SMS messages and log them.
 ///
 /// Returns the number of messages in the inbox and how many new ones were
@@ -1694,6 +1724,30 @@ mod tests {
         let result = poll_sms(&url, false, &mut seen, Some(&bal)).await;
         assert_eq!(result.unwrap(), (26, 0));
         assert_eq!(balance_and_failures(&bal).await, (Some(4.0), 1));
+    }
+
+    #[tokio::test]
+    async fn test_restart_waits_if_the_last_balance_is_recent() {
+        let (url, inbox) = inbox_modem().await;
+        let week = Duration::from_secs(7 * 86_400);
+        let mut config = balance_state().config.clone();
+        config.interval = week;
+        let dated = |index: i32, days_ago: i64, content: &str| {
+            let date = time::OffsetDateTime::now_utc() - time::Duration::days(days_ago);
+            let (h, m, s) = date.to_hms();
+            let date = format!("{} {h:02}:{m:02}:{s:02}", date.date());
+            (index, date, content.to_string())
+        };
+
+        assert!(balance_request_wait(&url, &config).await.is_zero());
+        *inbox.lock().unwrap() = vec![dated(2, 1, "not a balance"), dated(1, 5, "£5")];
+        let wait = balance_request_wait(&url, &config).await.as_secs_f64();
+        assert!((wait - 2.0 * 86_400.0).abs() < 60.0, "{wait}");
+        *inbox.lock().unwrap() = vec![dated(1, 8, "£5")];
+        assert!(balance_request_wait(&url, &config).await.is_zero());
+        // Unreadable: ask, rather than wait without knowing.
+        *inbox.lock().unwrap() = vec![dated(1, 1, "broken")];
+        assert!(balance_request_wait(&url, &config).await.is_zero());
     }
 
     #[tokio::test]
