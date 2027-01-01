@@ -278,7 +278,9 @@ credit kills the alerting path *silently* — the webhook is still accepted and
 smser still returns success. See the `--balance-*` flags; omitting
 `--balance-request-to` gives passive operation, which costs nothing. After a
 restart, the next request waits until the last reply in the inbox is
-`--balance-interval-days` old, so restarts do not cost extra messages.
+`--balance-interval-days` old, so restarts normally do not cost extra messages.
+If it finds no usable reply, for example because the inbox cannot be read or the
+reply was deleted, it sends a request 60 seconds after the start.
 
 > **The balance timestamp is the reply's own date, with up to an hour of skew.**
 >
