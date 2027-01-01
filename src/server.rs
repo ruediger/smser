@@ -120,17 +120,29 @@ use tokio::sync::RwLock;
 use tokio::sync::oneshot; // New import
 use tokio::sync::watch;
 
+/// Names the crypto provider, as the process-wide default may lack the
+/// post-quantum key exchange.
+fn load_tls_config(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> Result<RustlsConfig, Box<dyn std::error::Error>> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+    let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, PrivateKeyDer::from_pem_file(key)?)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(RustlsConfig::from_config(Arc::new(config)))
+}
+
 pub async fn start_server(
     listener: TcpListener,
     shutdown_signal: oneshot::Receiver<()>,
     config: ServerConfig,
 ) {
-    // Install default crypto provider for rustls 0.23+
-    #[cfg(feature = "server")]
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-
     let start_time = Instant::now();
     let start_timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -366,9 +378,8 @@ pub async fn start_server(
     println!("listening on {}", addr);
 
     if let (Some(cert), Some(key)) = (config.tls_cert, config.tls_key) {
-        let tls_config = RustlsConfig::from_pem_file(cert, key)
-            .await
-            .expect("Failed to load TLS certificate and key");
+        let tls_config =
+            load_tls_config(&cert, &key).expect("Failed to load TLS certificate and key");
 
         // Start HTTP redirect server if configured
         if let Some(http_port) = config.http_redirect_port {
@@ -2499,6 +2510,39 @@ mod tests {
         assert!(response.status().is_success());
         let body = response.text().await.expect("Failed to get response body");
         assert!(body.contains("smser Gateway"));
+
+        // Clients that can do it get a post-quantum key exchange, and others
+        // can still connect.
+        let cert = cert.cert.der().clone();
+        let negotiate = move |offered: Vec<&'static dyn rustls::crypto::SupportedKxGroup>| {
+            use rustls::{ClientConfig, ClientConnection, RootCertStore};
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = offered;
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let config = ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = "localhost".try_into().unwrap();
+            let mut tls = ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            while tls.is_handshaking() {
+                tls.complete_io(&mut socket).unwrap();
+            }
+            tls.negotiated_key_exchange_group().unwrap().name()
+        };
+        tokio::task::spawn_blocking(move || {
+            use aws_lc_rs::kx_group;
+            use rustls::{NamedGroup, crypto::aws_lc_rs};
+            let all = aws_lc_rs::default_provider().kx_groups;
+            assert_eq!(negotiate(all), NamedGroup::X25519MLKEM768);
+            assert_eq!(negotiate(vec![kx_group::X25519]), NamedGroup::X25519);
+            assert_eq!(negotiate(vec![kx_group::SECP384R1]), NamedGroup::secp384r1);
+        })
+        .await
+        .unwrap();
 
         // Clean up
         tx.send(()).unwrap();
